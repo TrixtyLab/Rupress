@@ -46,7 +46,7 @@ const requireAllPlatforms = process.argv.includes('--require-all');
 const BINDING_PREFIX = {
   win32: 'win',
   linux: 'lin',
-  darwin: 'mac'
+  //darwin: 'mac'
 };
 
 /**
@@ -55,7 +55,7 @@ const BINDING_PREFIX = {
 const PRIMARY_ARCH = {
   win32: 'x64',
   linux: 'x64',
-  darwin: 'arm64'
+  //darwin: 'arm64'
 };
 
 /**
@@ -64,14 +64,19 @@ const PRIMARY_ARCH = {
 const LIBRARY_NAMES = {
   win32: 'server.dll',
   linux: 'libserver.so',
-  darwin: 'libserver.dylib'
+  //darwin: 'libserver.dylib'
 };
 
 /**
  * The bindings a publishable package must contain. Intel macOS is an extra
  * binary built from the same macOS runner.
  */
-const REQUIRED_PLATFORM_BINDINGS = ['win.node', 'lin.node', 'mac.node', 'mac-x64.node'];
+const REQUIRED_PLATFORM_BINDINGS = [
+  'win.node', 
+  'lin.node', 
+  //'mac.node', 
+  //'mac-x64.node'
+];
 
 /**
  * The files of the JavaScript layer generated on every build.
