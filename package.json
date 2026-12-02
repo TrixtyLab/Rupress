@@ -1,6 +1,6 @@
 {
   "name": "@trixtylab/rupress",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "HTTP server written in Rust (Tokio + Hyper) with a declarative API, the complete HTTP status system and first class support for React and Vite",
   "keywords": [
     "rupress",
@@ -50,10 +50,6 @@
     "README.md",
     "LICENSE.md"
   ],
-  "publishConfig": {
-    "registry": "https://npm.pkg.github.com",
-    "access": "public"
-  },
   "scripts": {
     "build": "node ./scripts/build.js",
     "build:release": "node ./scripts/build.js --release",
