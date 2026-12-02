@@ -23,7 +23,7 @@ jobs:
           - name: Linux x64
             os: ubuntu-latest
           - name: macOS arm64 + x64
-            os: macos-15
+            os: macos-16
 
     steps:
       - name: Checkout
