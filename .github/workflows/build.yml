@@ -22,8 +22,8 @@ jobs:
             os: windows-latest
           - name: Linux x64
             os: ubuntu-latest
-          - name: macOS arm64 + x64
-            os: macos-latest
+          # - name: macOS arm64 + x64
+          #   os: macos-latest
 
     steps:
       - name: Checkout

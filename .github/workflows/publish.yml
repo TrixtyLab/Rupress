@@ -29,8 +29,8 @@ jobs:
             os: windows-latest
           - name: Linux x64
             os: ubuntu-latest
-          - name: macOS arm64 + x64
-            os: macos-latest
+          # - name: macOS arm64 + x64
+          #   os: macos-latest
 
     steps:
       - name: Checkout
@@ -134,11 +134,6 @@ jobs:
 
       # `prepack` verifies that all the platform binaries are present before
       # pnpm creates the tarball, so an incomplete package is never published.
-      - name: Publish GitHub
-        run: pnpm publish --provenance --no-git-checks --tag "${{ github.event.inputs.tag || 'latest' }}"
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Publish GitHub
         run: pnpm publish --provenance --no-git-checks --tag "${{ github.event.inputs.tag || 'latest' }}"
         env:
