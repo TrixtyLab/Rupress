@@ -32,6 +32,16 @@ const server = await serve(3000, {
 console.log(`Listening on ${server.url}`);
 ```
 
+## SO
+
+---
+
+| SO          | Supported      |
+| ----------- | -------------- |
+| **Windows** | Yes            |
+| **Linux**   | Yes            |
+| **MacOs**   | Not guaranteed |
+
 ---
 
 ## What it provides
@@ -48,7 +58,7 @@ console.log(`Listening on ${server.url}`);
 
 ---
 
-## Installation
+## Installation (GitHub Packages)
 
 The package is published in **GitHub Packages**, so the registry has to be configured once:
 
