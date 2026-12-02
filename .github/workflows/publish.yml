@@ -145,6 +145,6 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish Npm
-        run: pnpm publish --provenance --no-git-checks --access public --tag "${{ github.event.inputs.tag || 'latest' }}"
+        run: pnpm publish --provenance --registry --registry=https://npm.pkg.github.com --no-git-checks --access public --tag "${{ github.event.inputs.tag || 'latest' }}"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
