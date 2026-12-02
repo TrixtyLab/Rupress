@@ -132,12 +132,9 @@ jobs:
         env:
           OPENSSL_PATH: /usr/bin/openssl
 
-      - name: Publish Npm
-        run: pnpm publish --provenance --registry=https://registry.npmjs.org --no-git-checks --access public --tag "${{ github.event.inputs.tag || 'latest' }}"
-
-      # `prepack` verifies that all the platform binaries are present before
-      # pnpm creates the tarball, so an incomplete package is never published.
       - name: Publish GitHub
-        run: pnpm publish --provenance --registry=https://npm.pkg.github.com --no-git-checks --tag "${{ github.event.inputs.tag || 'latest' }}"
+        run: pnpm publish --provenance --config.publishConfig.registry=https://npm.pkg.github.com --no-git-checks --tag "${{ github.event.inputs.tag || 'latest' }}"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish Npm
+        run: pnpm publish --provenance --registry=https://registry.npmjs.org --no-git-checks --access public --tag "${{ github.event.inputs.tag || 'latest' }}"
