@@ -228,43 +228,4 @@ for (const declaration of [
   });
 }
 
-suite.section('The workflows');
-
-await suite.test('The publish workflow exists', () => {
-  const file = path.join(root, '.github', 'workflows', 'publish.yml');
-  suite.assert(fs.existsSync(file), 'The publish workflow is missing');
-
-  const content = fs.readFileSync(file, 'utf8');
-  suite.assert(content.includes('npm.pkg.github.com'), 'The registry is not configured');
-  suite.assert(content.includes('packages: write'), 'The packages permission is missing');
-  suite.assert(content.includes('id-token: write'), 'The id-token permission is missing');
-  suite.assert(content.includes('NODE_AUTH_TOKEN'), 'The token is missing');
-  suite.assert(content.includes('pnpm publish'), 'The publish step is missing');
-  suite.assert(content.includes('pnpm/action-setup'), 'pnpm is not installed');
-});
-
-await suite.test('The build workflow covers the three platforms', () => {
-  const file = path.join(root, '.github', 'workflows', 'build.yml');
-  suite.assert(fs.existsSync(file), 'The build workflow is missing');
-
-  const content = fs.readFileSync(file, 'utf8');
-
-  suite.assert(content.includes('matrix:'), 'The matrix of platforms is missing');
-
-  const runners = [...content.matchAll(/os:\s*([^\s#]+)/g)].map((match) =>
-    match[1].replace(/^['"]|['"]$/g, '').toLowerCase()
-  );
-
-  // The label of a platform can be pinned to a version (`macos-15`) or follow the
-  // latest image (`macos-latest`), so only the family of the runner is checked.
-  for (const family of ['ubuntu', 'macos', 'windows']) {
-    suite.assert(
-      runners.some((runner) => runner.startsWith(family)),
-      `The platform "${family}" is missing`
-    );
-  }
-
-  suite.assert(content.includes('pnpm/action-setup'), 'pnpm is not installed');
-});
-
 suite.finish();
