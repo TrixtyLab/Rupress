@@ -132,6 +132,11 @@ jobs:
         env:
           OPENSSL_PATH: /usr/bin/openssl
 
+      - name: Publish GitHub
+        run: pnpm publish --provenance --config.publishConfig.registry=https://npm.pkg.github.com --no-git-checks --tag "${{ github.event.inputs.tag || 'latest' }}"
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Publish Npm
         run: |
           node -e '
