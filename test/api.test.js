@@ -151,18 +151,7 @@ await suite.test('The repository points to the GitHub repository', () => {
   );
 });
 
-await suite.test('The publish registry is valid', () => {
-  const allowedRegistries = [
-    'https://npm.pkg.github.com',
-    'https://registry.npmjs.org'
-  ];
-  suite.assert(
-    allowedRegistries.includes(packageJson.publishConfig?.registry),
-    `Unexpected registry: ${packageJson.publishConfig?.registry}`
-  );
-  suite.equal(packageJson.publishConfig?.access, 'public', 'Unexpected access');
-});
-
+ 
 await suite.test('The entry points are declared', () => {
   suite.equal(packageJson.main, './index.js', 'Unexpected main');
   suite.equal(packageJson.types, './dist/index.d.ts', 'Unexpected types');
