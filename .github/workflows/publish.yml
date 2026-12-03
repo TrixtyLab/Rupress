@@ -138,6 +138,14 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish Npm
-        run: pnpm publish --provenance --config.publishConfig.registry=https://registry.npmjs.org --no-git-checks --tag "${{ github.event.inputs.tag || 'latest' }}"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            pkg.publishConfig = { ...(pkg.publishConfig || {}), registry: "https://registry.npmjs.org/" };
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+          '
+          npm config set //registry.npmjs.org/:_authToken "${NODE_AUTH_TOKEN}"
+          pnpm publish --provenance --registry=https://registry.npmjs.org/ --no-git-checks --access public --tag "${{ github.event.inputs.tag || 'latest' }}"
