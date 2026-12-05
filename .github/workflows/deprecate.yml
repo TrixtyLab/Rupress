@@ -45,6 +45,11 @@ jobs:
 
           name="$(node -p "require('./package.json').name")"
 
+          # npm 11 enforces devEngines.packageManager from the nearest
+          # package.json. This repository pins pnpm, so run the npm commands
+          # from an empty directory to avoid EBADDEVENGINES.
+          cd "$(mktemp -d)"
+
           if [[ -n "${INPUT_VERSION:-}" ]]; then
             version="$INPUT_VERSION"
           else
