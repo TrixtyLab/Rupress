@@ -196,6 +196,13 @@ It is started manually from the Actions tab, or with the GitHub CLI:
 gh workflow run Deprecate -f version=1.0.7
 ```
 
+If npm answers `404 Not Found - PUT`, it could not authenticate the write. The `NPM_TOKEN`
+must belong to a maintainer of the package and have read/write access to it. A package
+configured with **Require two-factor authentication and disallow tokens** cannot be modified
+with a token, no matter which token is used; in that case the deprecation has to be done
+manually from npmjs.com with 2FA. The workflow prints the authenticated npm user and the
+maintainers of the package before trying.
+
 The same call can be made locally:
 
 ```bash

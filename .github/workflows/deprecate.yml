@@ -73,6 +73,16 @@ jobs:
             exit 1
           fi
 
+          # A 404 on the PUT below usually means the token cannot modify the
+          # package, so show which account it belongs to before trying.
+          if ! npm_user="$(npm whoami --registry=https://registry.npmjs.org/ 2>&1)"; then
+            echo "::error::The NPM_TOKEN could not authenticate with npmjs: ${npm_user}"
+            exit 1
+          fi
+          maintainers="$(npm owner ls "$name" --registry=https://registry.npmjs.org/ 2>/dev/null | tr '\n' ' ' || true)"
+          echo "Authenticated on npmjs as ${npm_user}"
+          echo "Maintainers of ${name}: ${maintainers:-unknown}"
+
           # A staged version is not visible to `npm view` until a maintainer
           # approves it, which makes this the right moment to deprecate.
           published="$(npm view "${name}@${version}" version --registry=https://registry.npmjs.org/ 2>/dev/null || true)"
@@ -83,7 +93,10 @@ jobs:
 
           message="${DEPRECATION_MESSAGE:-This version is deprecated. Upgrade to $version or newer.}"
           echo "Deprecating ${name}@<${version}: ${message}"
-          npm deprecate "${name}@<${version}" "$message" --registry=https://registry.npmjs.org/
+          if ! npm deprecate "${name}@<${version}" "$message" --registry=https://registry.npmjs.org/; then
+            echo "::error::npmjs rejected the deprecation with ${npm_user}. The token must belong to a maintainer of ${name} and have read/write access; a package set to \"Require 2FA and disallow tokens\" cannot be modified with a token."
+            exit 1
+          fi
 
           {
             echo "### Deprecation completed"
