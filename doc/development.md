@@ -180,8 +180,8 @@ The npm release is staged, so it only becomes installable after it is approved w
 that reason the deprecation is a separate manual workflow, `.github/workflows/deprecate.yml`,
 which is run after approving the staged version:
 
-- `version`: the newest version to keep; every npmjs version below it is deprecated. It
-  defaults to the version in `package.json`.
+- `version`: the newest version to keep; every npmjs version below it is deprecated. If it is
+  omitted, the latest published version (`dist-tags.latest`) is used.
 - `message`: the warning shown when installing a deprecated version. It defaults to
   `This version is deprecated. Upgrade to <version> or newer.`
 

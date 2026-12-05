@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Newest version to keep (older versions are deprecated; defaults to package.json)"
+        description: "Newest version to keep; older versions are deprecated (defaults to the latest version on npmjs)"
         required: false
         default: ""
       message:
@@ -44,7 +44,19 @@ jobs:
           set -euo pipefail
 
           name="$(node -p "require('./package.json').name")"
-          version="${INPUT_VERSION:-$(node -p "require('./package.json').version")}"
+
+          if [[ -n "${INPUT_VERSION:-}" ]]; then
+            version="$INPUT_VERSION"
+          else
+            if ! version="$(npm view "$name" dist-tags.latest --registry=https://registry.npmjs.org/)"; then
+              echo "::error::Could not resolve the latest version of ${name} from npmjs; pass the version explicitly"
+              exit 1
+            fi
+            if [[ -z "$version" ]]; then
+              echo "::error::${name} has no latest version on npmjs; pass the version explicitly"
+              exit 1
+            fi
+          fi
 
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\+[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::\"$version\" is not a stable semver version (expected X.Y.Z)"
