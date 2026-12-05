@@ -167,11 +167,42 @@ git push origin v1.0.0
 
 The workflow builds the addon on Windows, Linux and macOS (both macOS architectures), merges the
 binaries into a single `dist/`, runs the tests and publishes the package with a provenance
-attestation. The registry, the scope and the permissions are declared in `package.json`
+attestation. The npmjs release is staged and only becomes installable after a maintainer
+approves it with 2FA. The registry, the scope and the permissions are declared in `package.json`
 (`publishConfig`) and in the workflow.
 
 > GitHub Packages only accepts scoped packages, so the name of the package is
 > `'@trixtylab/rupress'` and the scope must match the owner of the repository.
+
+### Deprecating the old versions
+
+The npm release is staged, so it only becomes installable after it is approved with 2FA. For
+that reason the deprecation is a separate manual workflow, `.github/workflows/deprecate.yml`,
+which is run after approving the staged version:
+
+- `version`: the newest version to keep; every npmjs version below it is deprecated. It
+  defaults to the version in `package.json`.
+- `message`: the warning shown when installing a deprecated version. It defaults to
+  `This version is deprecated. Upgrade to <version> or newer.`
+
+The workflow refuses prerelease versions and checks that the given version is already published
+on npmjs, so it cannot deprecate the old releases before the new one is available. It requires
+the `NPM_TOKEN` secret and only applies to npmjs, because GitHub Packages does not implement
+`npm deprecate`.
+
+It is started manually from the Actions tab, or with the GitHub CLI:
+
+```bash
+gh workflow run Deprecate -f version=1.0.7
+```
+
+The same call can be made locally:
+
+```bash
+npm deprecate "@trixtylab/rupress@<1.0.7" \
+  "This version is deprecated. Upgrade to 1.0.7 or newer." \
+  --registry https://registry.npmjs.org
+```
 
 To publish a tarball locally, all the platform binaries must be present in `dist/`:
 

@@ -1,0 +1,76 @@
+name: Deprecate
+
+# The npm release is staged by the Publish workflow. Run this workflow only
+# after the staged version has been approved on npmjs, so the old versions are
+# never deprecated before the new one is installable.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Newest version to keep (older versions are deprecated; defaults to package.json)"
+        required: false
+        default: ""
+      message:
+        description: "Message shown when installing a deprecated version (defaults to an upgrade notice)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  deprecate:
+    name: Deprecate the old versions on npmjs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install Node.js
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 26
+          registry-url: https://registry.npmjs.org
+
+      - name: Deprecate
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+          DEPRECATION_MESSAGE: ${{ inputs.message }}
+        run: |
+          set -euo pipefail
+
+          name="$(node -p "require('./package.json').name")"
+          version="${INPUT_VERSION:-$(node -p "require('./package.json').version")}"
+
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::\"$version\" is not a stable semver version (expected X.Y.Z)"
+            exit 1
+          fi
+
+          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
+            echo "::error::The NPM_TOKEN secret is required to deprecate the old versions"
+            exit 1
+          fi
+
+          # A staged version is not visible to `npm view` until a maintainer
+          # approves it, which makes this the right moment to deprecate.
+          published="$(npm view "${name}@${version}" version --registry=https://registry.npmjs.org/ 2>/dev/null || true)"
+          if [[ "$published" != "$version" ]]; then
+            echo "::error::${name}@${version} is not published on npmjs yet; approve the staged release first"
+            exit 1
+          fi
+
+          message="${DEPRECATION_MESSAGE:-This version is deprecated. Upgrade to $version or newer.}"
+          echo "Deprecating ${name}@<${version}: ${message}"
+          npm deprecate "${name}@<${version}" "$message" --registry=https://registry.npmjs.org/
+
+          {
+            echo "### Deprecation completed"
+            echo "- Package: \`${name}\`"
+            echo "- Deprecated versions: \`<${version}\`"
+            echo "- Message: ${message}"
+          } >> "$GITHUB_STEP_SUMMARY"

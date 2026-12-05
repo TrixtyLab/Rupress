@@ -146,3 +146,16 @@ jobs:
             fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
           '
           pnpm stage publish --provenance --registry=https://registry.npmjs.org/ --no-git-checks --access public --tag "${{ github.event.inputs.tag || 'latest' }}"
+
+      # The npm release is staged until a maintainer approves it with 2FA.
+      # After approving it, run the "Deprecate" workflow to mark the older
+      # versions as deprecated.
+      - name: Next steps
+        shell: bash
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          {
+            echo "### Next step"
+            echo "1. Approve the staged \`$version\` release on npmjs with 2FA."
+            echo "2. Run the **Deprecate** workflow with \`version=$version\` to deprecate the older releases."
+          } >> "$GITHUB_STEP_SUMMARY"
