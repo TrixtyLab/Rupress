@@ -49,19 +49,6 @@ jobs:
       - name: Build (release)
         run: pnpm build:release
 
-      # One macOS runner builds both architectures: rustc can cross-compile
-      # between Apple Silicon and Intel with the same Xcode toolchain.
-      - name: Build the other macOS architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          target="x86_64-apple-darwin"
-          if [ "${{ runner.arch }}" != "ARM64" ]; then
-            target="aarch64-apple-darwin"
-          fi
-          rustup target add "$target"
-          node ./scripts/build.js --release --target "$target"
-
       - name: Test
         run: pnpm test
         env:
@@ -114,8 +101,8 @@ jobs:
         env:
           OPENSSL_PATH: /usr/bin/openssl
 
-      # `prepack` verifies that win.node, lin.node, mac.node and mac-x64.node
-      # are all present, so an incomplete package can never be created.
+      # `prepack` verifies that win.node and lin.node are present, so an
+      # incomplete package can never be created.
       - name: Create the tarball
         run: pnpm pack --pack-destination ./release
 

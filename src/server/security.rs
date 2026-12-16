@@ -1,9 +1,78 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use hyper::header::HeaderMap;
+use ipnet::IpNet;
+
 use crate::auth::AuthConfig;
 use crate::tls::TlsConfig;
+
+/**
+ * The proxies that are allowed to describe the client with `X-Forwarded-For`.
+ */
+#[derive(Clone, Debug, Default)]
+pub enum TrustProxy {
+    /// The header is ignored and the peer address is used (default).
+    #[default]
+    Disabled,
+    /// Every proxy is trusted. It warns when the server starts.
+    All,
+    /// Only the listed addresses and CIDR ranges are trusted.
+    Networks(Vec<IpNet>),
+}
+
+impl TrustProxy {
+    /**
+     * Parses the list exposed by JavaScript. `*` trusts every proxy.
+     */
+    pub fn from_list(entries: &[String]) -> Result<Self, String> {
+        if entries.iter().any(|entry| entry.trim() == "*") {
+            return Ok(Self::All);
+        }
+
+        let mut networks = Vec::with_capacity(entries.len());
+
+        for entry in entries {
+            let entry = entry.trim();
+
+            if entry.is_empty() {
+                continue;
+            }
+
+            let network = if let Ok(network) = entry.parse::<IpNet>() {
+                network
+            } else if let Ok(address) = entry.parse::<IpAddr>() {
+                IpNet::from(address)
+            } else {
+                return Err(format!(
+                    "Invalid trustProxy entry '{}': expected an IP address or a CIDR range.",
+                    entry
+                ));
+            };
+
+            networks.push(network);
+        }
+
+        if networks.is_empty() {
+            Ok(Self::Disabled)
+        } else {
+            Ok(Self::Networks(networks))
+        }
+    }
+
+    /**
+     * Whether an address belongs to a trusted proxy.
+     */
+    fn matches(&self, address: &IpAddr) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::All => true,
+            Self::Networks(networks) => networks.iter().any(|network| network.contains(address)),
+        }
+    }
+}
 
 /**
  * Security configuration for DDoS, body size limits, and browser protection headers.
@@ -21,6 +90,7 @@ pub struct SecurityConfig {
     pub enable_security_headers: bool,
     pub auth: AuthConfig,
     pub tls: TlsConfig,
+    pub trust_proxy: TrustProxy,
 }
 
 impl Default for SecurityConfig {
@@ -34,8 +104,82 @@ impl Default for SecurityConfig {
             enable_security_headers: true,
             auth: AuthConfig::default(),
             tls: TlsConfig::default(),
+            trust_proxy: TrustProxy::Disabled,
         }
     }
+}
+
+/**
+ * Parses one entry of `X-Forwarded-For`, accepting an optional port.
+ */
+fn parse_forwarded_ip(value: &str) -> Option<IpAddr> {
+    let value = value.trim().trim_matches('"');
+
+    if value.is_empty() {
+        return None;
+    }
+
+    if let Ok(address) = value.parse::<IpAddr>() {
+        return Some(address);
+    }
+
+    // IPv6 literal with a port: `[::1]:1234`.
+    if let Some(rest) = value.strip_prefix('[') {
+        if let Some((host, _)) = rest.split_once(']') {
+            return host.parse().ok();
+        }
+    }
+
+    // IPv4 with a port: `203.0.113.7:5678`.
+    if let Some((host, port)) = value.rsplit_once(':') {
+        if !port.is_empty() && port.chars().all(|character| character.is_ascii_digit()) {
+            if let Ok(address) = host.parse::<IpAddr>() {
+                if address.is_ipv4() {
+                    return Some(address);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/**
+ * Resolves the address of the client, honoring the trusted proxies.
+ *
+ * The chain is walked from right to left: every hop is only taken when the
+ * address that forwarded it is trusted, so a client cannot forge its address by
+ * prepending entries to `X-Forwarded-For`. The first untrusted address wins.
+ */
+pub fn resolve_client_ip(peer: IpAddr, headers: &HeaderMap, trust: &TrustProxy) -> IpAddr {
+    if matches!(trust, TrustProxy::Disabled) {
+        return peer;
+    }
+
+    let mut entries: Vec<&str> = Vec::new();
+
+    for value in headers.get_all("x-forwarded-for").iter() {
+        match value.to_str() {
+            Ok(text) => entries.extend(text.split(',')),
+            // A header that is not valid text cannot be trusted at all.
+            Err(_) => return peer,
+        }
+    }
+
+    let mut current = peer;
+
+    for entry in entries.iter().rev() {
+        if !trust.matches(&current) {
+            break;
+        }
+
+        match parse_forwarded_ip(entry) {
+            Some(address) => current = address,
+            None => break,
+        }
+    }
+
+    current
 }
 
 /**
@@ -96,10 +240,30 @@ impl RateLimiter {
             state.last_cleanup = now;
         }
 
-        // Hard limit on the tracked clients: the state is reset instead of growing
-        // without limits when the limit is reached.
+        // Hard limit on the tracked clients: the least recently seen buckets are
+        // evicted instead of growing the map without limits.
         if state.records.len() >= MAX_TRACKED_CLIENTS {
-            state.records.clear();
+            let retention = self.window * 2;
+            state
+                .records
+                .retain(|_, (_, start)| now.duration_since(*start) < retention);
+
+            if state.records.len() >= MAX_TRACKED_CLIENTS {
+                let mut ages: Vec<(String, Instant)> = state
+                    .records
+                    .iter()
+                    .map(|(key, (_, start))| (key.clone(), *start))
+                    .collect();
+                ages.sort_by_key(|(_, start)| *start);
+
+                // A tenth of the map is released in one pass, so the eviction cost
+                // is amortized instead of paid by every request once it is full.
+                let release = (MAX_TRACKED_CLIENTS / 10).max(1);
+                for (key, _) in ages.into_iter().take(release) {
+                    state.records.remove(&key);
+                }
+            }
+
             state.last_cleanup = now;
         }
 

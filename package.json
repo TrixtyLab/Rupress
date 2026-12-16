@@ -1,6 +1,6 @@
 {
   "name": "@trixtylab/rupress",
-  "version": "1.0.6",
+  "version": "1.1.0",
   "description": "HTTP server written in Rust (Tokio + Hyper) with a declarative API, the complete HTTP status system and first class support for React and Vite",
   "keywords": [
     "rupress",
@@ -47,6 +47,7 @@
     "index.js",
     "dist",
     "doc",
+    "assets",
     "README.md",
     "LICENSE.md"
   ],
@@ -65,10 +66,11 @@
     "test:validation": "node ./test/validation.test.js",
     "test:regressions": "node ./test/regressions.test.js",
     "test:frontend": "node ./test/frontend.test.js",
+    "test:features": "node ./test/features.test.js",
     "test:security": "node ./test/security.test.js"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=26"
   },
   "devEngines": {
     "packageManager": {

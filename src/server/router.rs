@@ -8,6 +8,83 @@ use crate::url::decode_path;
 pub const HTTP_METHODS: &[&str] = &["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"];
 
 /**
+ * Configuration of the CORS layer.
+ *
+ * An empty origin list means `*`. When credentials are enabled the origin is
+ * echoed back, because the wildcard cannot be combined with credentials.
+ */
+#[derive(Clone, Debug, Default)]
+pub struct CorsConfig {
+    pub enabled: bool,
+    pub origins: Vec<String>,
+    pub methods: Vec<String>,
+    pub headers: Vec<String>,
+    pub credentials: bool,
+    pub max_age: Option<u32>,
+}
+
+impl CorsConfig {
+    /**
+     * The `Access-Control-Allow-Origin` value for a request, if the origin is allowed.
+     */
+    pub fn allowed_origin(&self, request_origin: Option<&str>) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+
+        let wildcard = self.origins.is_empty() || self.origins.iter().any(|origin| origin == "*");
+
+        if wildcard {
+            if self.credentials {
+                return request_origin.map(|origin| origin.to_string());
+            }
+            return Some("*".to_string());
+        }
+
+        let origin = request_origin?;
+
+        if self
+            .origins
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(origin))
+        {
+            Some(origin.to_string())
+        } else {
+            None
+        }
+    }
+
+    /**
+     * The `Access-Control-Allow-Methods` value.
+     */
+    pub fn methods_header(&self) -> String {
+        if self.methods.is_empty() {
+            "GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS".to_string()
+        } else {
+            self.methods.join(", ")
+        }
+    }
+
+    /**
+     * The `Access-Control-Allow-Headers` value.
+     */
+    pub fn headers_header(&self) -> String {
+        if self.headers.is_empty() {
+            "*".to_string()
+        } else {
+            self.headers.join(", ")
+        }
+    }
+
+    /**
+     * The `Access-Control-Max-Age` value.
+     */
+    pub fn max_age_header(&self) -> u32 {
+        self.max_age.unwrap_or(86_400)
+    }
+}
+
+/**
  * Translates the Express-like parameter syntax (`:id`, `:rest*`) into the syntax
  * expected by matchit (`{id}`, `{*rest}`).
  *
@@ -68,7 +145,7 @@ pub struct MethodRouter {
     routers: HashMap<String, matchit::Router<(Arc<HandlerTsfn>, RouteAuth)>>,
     fallback: Option<Arc<HandlerTsfn>>,
     static_routes: Vec<(String, PathBuf)>,
-    cors_enabled: bool,
+    cors: CorsConfig,
 }
 
 impl MethodRouter {
@@ -77,16 +154,16 @@ impl MethodRouter {
             routers: HashMap::new(),
             fallback: None,
             static_routes: Vec::new(),
-            cors_enabled: false,
+            cors: CorsConfig::default(),
         }
     }
 
-    pub fn set_cors(&mut self, enabled: bool) {
-        self.cors_enabled = enabled;
+    pub fn set_cors(&mut self, config: CorsConfig) {
+        self.cors = config;
     }
 
-    pub fn is_cors_enabled(&self) -> bool {
-        self.cors_enabled
+    pub fn cors(&self) -> CorsConfig {
+        self.cors.clone()
     }
 
     pub fn add_static(&mut self, prefix: String, dir: PathBuf) {

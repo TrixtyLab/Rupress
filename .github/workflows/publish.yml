@@ -56,19 +56,6 @@ jobs:
       - name: Build (release)
         run: pnpm build:release
 
-      # One macOS runner builds both architectures: rustc can cross-compile
-      # between Apple Silicon and Intel with the same Xcode toolchain.
-      - name: Build the other macOS architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          target="x86_64-apple-darwin"
-          if [ "${{ runner.arch }}" != "ARM64" ]; then
-            target="aarch64-apple-darwin"
-          fi
-          rustup target add "$target"
-          node ./scripts/build.js --release --target "$target"
-
       - name: Test
         run: pnpm test
         env:
@@ -106,7 +93,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       # Every platform builds its own binary; the publish job merges them into
-      # dist/ so the published package works on Windows, Linux and macOS.
+      # dist/ so the published package works on Windows and Linux.
       - name: Download the native binaries
         uses: actions/download-artifact@v8.0.2
         with:

@@ -13,9 +13,10 @@ declarative JavaScript API.
 | 4 | [Declarative validation](./validation.md) | Describe the expected fields and delegate the errors. |
 | 5 | [Authentication](./authentication.md) | API keys, JWT and per route permissions. |
 | 6 | [React, Vite and SPAs](./frontend.md) | Static files, fallback, caching, proxy and WebSocket. |
-| 7 | [Security](./security.md) | The active protections, their defaults and how to tune them. |
+| 7 | [Security](./security.md) | The active protections, their defaults and the tunable limits. |
 | 8 | [Architecture](./architecture.md) | The split between Rust and JavaScript and the build pipeline. |
 | 9 | [Development](./development.md) | Building, running the tests and contributing. |
+| 10 | [Limitations](./limitations.md) | What the server does not do, and what to use instead. |
 
 ## Conventions
 
@@ -27,11 +28,11 @@ declarative JavaScript API.
 
 ## Requirements
 
-- **Node.js 18** or newer.
+- **Node.js 26** or newer.
 - **Rust** (stable toolchain) only when compiling the project from source.
-- **pnpm** (or npm) to install the dependencies and run the scripts.
+- **pnpm** to work on the repository. npm still works to consume the published package.
 
 ## Links
 
 - [Repository](../README.md)
-- [TypeScript types](../src/js/index.d.ts)
+- [TypeScript types](https://github.com/TrixtyLab/Rupress/blob/main/src/js/index.d.ts)

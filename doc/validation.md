@@ -54,13 +54,20 @@ await serve(3000, {
   `{ post: { title: 'Hello' } }`. For a flat body describe a flat schema
   (`{ title: { type: 'string', required: true } }`).
 - The `query` and `params` schemas are **flat**, because both sources are flat.
+- Validation stops at the **first error**; the remaining fields are not checked. With
+  `validation.collectErrors` every invalid field is reported at once (see below).
+- The request is **never mutated**: the validated values are returned in a copy and assigned to
+  the context, so the handler receives the typed values and the defaults without the original
+  objects being modified.
+- The schemas are validated when the server starts: an unknown `type`, a malformed `pattern` or
+  `patternFlags`, or an `enum` that is not an array are reported before the first request.
 
 ---
 
 ## Full example
 
 ```js
-'POST /posts/:id': {
+'/posts/:id': {
   fields: {
     post: {
       title: { type: 'string', required: true },
@@ -117,6 +124,39 @@ The default status of a route can be set with `validation`:
 }
 ```
 
+### Collecting every error
+
+By default the first invalid field stops the validation. With `collectErrors` every field is
+checked and the errors are reported together in `details.errors`:
+
+```js
+'/posts': {
+  fields: {
+    title: { type: 'string', required: true },
+    age: { type: 'integer', min: 18 }
+  },
+  validation: { collectErrors: true },
+  POST: ({ body }) => body
+}
+```
+
+```json
+{
+  "error": "Unprocessable Content",
+  "status": 422,
+  "message": "The request does not match the expected schema.",
+  "details": {
+    "errors": [
+      { "field": "title", "reason": "required", "message": "Field title is required" },
+      { "field": "age", "reason": "min", "message": "..." }
+    ]
+  }
+}
+```
+
+The envelope keeps the usual `error`, `status`, `message` and `details` keys, so the consumers
+that only read the first error keep working.
+
 ---
 
 ## The options of a field
@@ -126,11 +166,12 @@ The default status of a route can be set with `validation`:
 | `type` / `format`         | `string`  | `string`, `number`, `integer`, `boolean`, `array`, `object`, `email`, `url`, `uuid`, `date`. |
 | `required`                | `boolean` | When `true`, the field is mandatory (`undefined`, `null` and `''` count as missing).         |
 | `default`                 | `any`     | Value applied when the field does not arrive.                                                |
-| `status`                  | `number`  | The HTTP status of the generated error (defaults to `422`).                                  |
+| `status`                  | `number`  | The HTTP status of the generated error (an integer between 400 and 599, defaults to `422`). |
 | `message`                 | `string`  | Message template; `{}` is replaced by the path of the field.                                 |
 | `min` / `max`             | `number`  | Numeric range.                                                                               |
 | `minLength` / `maxLength` | `number`  | Length of the strings.                                                                       |
 | `pattern`                 | `string`  | Regular expression the string must match.                                                    |
+| `patternFlags`            | `string`  | Flags of the regular expression (`i`, `m`, `s`, `u`…). Requires `pattern`.                   |
 | `enum`                    | `array`   | List of allowed values.                                                                      |
 | `minItems` / `maxItems`   | `number`  | Number of elements of an array.                                                              |
 
@@ -159,6 +200,7 @@ declared, the value is converted and the handler receives it already typed:
 ```js
 '/items/:id': {
   query: { page: { type: 'integer', default: 1 } },
+  params: { id: { type: 'integer', required: true } },
   GET: ({ params, query }) => {
     query.page;   // 3 (a number), not '3'
     params.id;    // 42 (a number), not '42'
@@ -169,7 +211,8 @@ declared, the value is converted and the handler receives it already typed:
 If the conversion is not possible (for example `?page=abc` with `type: 'integer'`), the
 validation fails with a `422`.
 
-The arrays of the query string are split by commas: `?tags=a,b,c` → `['a', 'b', 'c']`.
+The arrays of the query string are split by commas: `?tags=a,b,c` → `['a', 'b', 'c']`. When a key
+is repeated (`?tag=a&tag=b`) `ctx.query` keeps the last value and `ctx.queryAll` keeps every one.
 
 ---
 
@@ -220,10 +263,18 @@ import {
   collectFields,
 } from "@trixtylab/rupress";
 
-validateBody({ title: { type: "string", required: true } }, { title: "Hello" });
+const validated = validateBody(
+  { title: { type: "string", required: true } },
+  { title: "Hello" },
+);
 
-validateRequest(
+const sources = validateRequest(
   { fields: schema, query: querySchema },
   { body, query, params },
 );
+// { body, query, params } — the validated copies
 ```
+
+Both helpers **return the validated copies** and never mutate their arguments. When
+`collectErrors` is enabled they throw a single `HttpError` whose `details.errors` lists every
+invalid field.

@@ -280,9 +280,11 @@ A handler can return an object with `status`, `body`, `headers`, `binary` or `in
 'GET /download': () => ({
   status: 206,
   headers: { 'content-type': 'application/pdf' },
-  body: pdfBuffer
+  binary: pdfBuffer
 });
 ```
 
-> An object only defines the response when **all** its keys are response keys and the `status`
-> is numeric. A data object such as `{ status: 'online' }` is serialized as the JSON body.
+> An object defines the response when **all** its keys are response keys
+> (`status`, `body`, `headers`, `binary`, `interim`). If `status` is present it must be numeric;
+> an object such as `{ status: 'online' }` or `{ saved: true, body: ... }` is serialized as the
+> JSON body. Bytes belong in `binary`; `body` is for strings and JSON-serializable values.

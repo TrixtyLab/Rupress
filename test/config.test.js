@@ -85,6 +85,84 @@ await suite.test('An invalid schema is rejected when the server starts', async (
   );
 });
 
+await suite.test('An unknown field type is rejected when the server starts', async () => {
+  await suite.throws(
+    () => serve(0, { '/x': { fields: { title: { type: 'strng' } }, POST: () => ({}) } }),
+    TypeError,
+    'The unknown type was accepted'
+  );
+});
+
+await suite.test('An enum that is not an array is rejected when the server starts', async () => {
+  await suite.throws(
+    () => serve(0, { '/x': { query: { sort: { type: 'string', enum: 'asc' } }, GET: () => ({}) } }),
+    TypeError,
+    'The invalid enum was accepted'
+  );
+});
+
+await suite.test('An invalid pattern is rejected when the server starts', async () => {
+  await suite.throws(
+    () => serve(0, { '/x': { params: { id: { type: 'string', pattern: '[' } }, GET: () => ({}) } }),
+    TypeError,
+    'The invalid pattern was accepted'
+  );
+});
+
+await suite.test('An invalid validation status is rejected when the server starts', async () => {
+  await suite.throws(
+    () => serve(0, { '/x': { query: { page: { type: 'integer', status: 99 } }, GET: () => ({}) } }),
+    TypeError,
+    'The invalid status was accepted'
+  );
+});
+
+await suite.test('A method-prefixed route with a nested verb is rejected', async () => {
+  await suite.throws(
+    () =>
+      serve(0, {
+        'POST /x': {
+          fields: { name: { type: 'string', required: true } },
+          POST: () => ({})
+        }
+      }),
+    TypeError,
+    'The nested verb was accepted'
+  );
+});
+
+await suite.test('A method-prefixed route without a handler is rejected', async () => {
+  await suite.throws(
+    () => serve(0, { 'POST /x': { fields: { name: { type: 'string' } } } }),
+    TypeError,
+    'The route without a handler was accepted'
+  );
+});
+
+await suite.test('An unknown option of a path object is rejected', async () => {
+  await suite.throws(
+    () => serve(0, { '/x': { GETT: () => ({}) } }),
+    TypeError,
+    'The unknown method was accepted'
+  );
+});
+
+await suite.test('A path object without methods is rejected', async () => {
+  await suite.throws(
+    () => serve(0, { '/x': { fields: { name: { type: 'string' } } } }),
+    TypeError,
+    'The path object without methods was accepted'
+  );
+});
+
+await suite.test('A method of a path object without a function is rejected', async () => {
+  await suite.throws(
+    () => serve(0, { '/x': { GET: 'not-a-function' } }),
+    TypeError,
+    'The non-function handler was accepted'
+  );
+});
+
 suite.section('The static files');
 
 await suite.test('A missing static directory is rejected', async () => {
@@ -216,7 +294,7 @@ suite.section('The documentation');
 
 const docFiles = ['README.md', 'doc/README.md', 'doc/api.md', 'doc/frontend.md', 'doc/security.md',
   'doc/validation.md', 'doc/authentication.md', 'doc/http-statuses.md', 'doc/architecture.md',
-  'doc/development.md', 'doc/getting-started.md'];
+  'doc/development.md', 'doc/getting-started.md', 'doc/limitations.md'];
 
 await suite.test('Every document exists', () => {
   for (const file of docFiles) {

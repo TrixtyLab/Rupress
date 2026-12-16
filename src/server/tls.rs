@@ -1,6 +1,6 @@
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use base64::engine::general_purpose::STANDARD;
@@ -12,14 +12,166 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
 /**
+ * The trust store used to verify the certificates of the proxy upstreams.
+ */
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TlsRootPolicy {
+    /// The Mozilla roots shipped with the package by `webpki-roots`.
+    #[default]
+    Bundled,
+    /// The trust store of the operating system.
+    System,
+    /// Both stores, so a public certificate and a corporate root are accepted.
+    Both,
+}
+
+impl TlsRootPolicy {
+    /**
+     * Parses the value exposed by JavaScript.
+     */
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "bundled" => Ok(Self::Bundled),
+            "system" => Ok(Self::System),
+            "both" => Ok(Self::Both),
+            other => Err(format!(
+                "Invalid TLS roots policy '{}': expected 'bundled', 'system' or 'both'.",
+                other
+            )),
+        }
+    }
+}
+
+/**
  * Configuration of the TLS connections opened by the proxy.
  */
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct TlsConfig {
     /// Disables the verification of the certificate (development only).
     pub insecure: bool,
     /// Additional certificates to trust, in PEM format.
     pub ca: Option<String>,
+    /// The trust store used to verify the upstream certificates.
+    pub roots: TlsRootPolicy,
+    /// The client configuration is compiled once and reused by every connection.
+    cached: Arc<OnceLock<Result<Arc<ClientConfig>, String>>>,
+}
+
+impl std::fmt::Debug for TlsConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TlsConfig")
+            .field("insecure", &self.insecure)
+            .field("has_ca", &self.ca.is_some())
+            .field("roots", &self.roots)
+            .finish()
+    }
+}
+
+/**
+ * Loads the trust store of the operating system.
+ *
+ * A system store that cannot be read is a hard error: silently falling back to
+ * the bundled roots would accept a different set of certificates than requested.
+ */
+fn load_system_roots() -> Result<Vec<CertificateDer<'static>>, String> {
+    let result = rustls_native_certs::load_native_certs();
+
+    if result.certs.is_empty() {
+        let details = if result.errors.is_empty() {
+            "no certificate was found".to_string()
+        } else {
+            result
+                .errors
+                .iter()
+                .map(|error| error.to_string())
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+
+        return Err(format!(
+            "The trust store of the operating system could not be loaded: {}.",
+            details
+        ));
+    }
+
+    if !result.errors.is_empty() {
+        eprintln!(
+            "[server] WARNING: some system certificates could not be loaded ({} errors).",
+            result.errors.len()
+        );
+    }
+
+    Ok(result.certs)
+}
+
+impl TlsConfig {
+    /**
+     * Discards the compiled configuration after the options changed.
+     */
+    pub fn reset_cache(&mut self) {
+        self.cached = Arc::new(OnceLock::new());
+    }
+
+    /**
+     * Returns the compiled client configuration, building it on first use.
+     */
+    pub fn client_config(&self) -> io::Result<Arc<ClientConfig>> {
+        if let Some(cached) = self.cached.get() {
+            return cached
+                .clone()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error));
+        }
+
+        let built = self.build_client_config();
+
+        // A concurrent caller may have stored its own copy first; both are valid.
+        let _ = self.cached.set(built.clone());
+
+        built.map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+    }
+
+    /**
+     * Builds the client configuration from the current options.
+     */
+    fn build_client_config(&self) -> Result<Arc<ClientConfig>, String> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+
+        let builder = ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(|error| error.to_string())?;
+
+        if self.insecure {
+            // The verification is disabled explicitly: the certificate is not checked.
+            let config = builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoVerification(provider)))
+                .with_no_client_auth();
+
+            return Ok(Arc::new(config));
+        }
+
+        let mut roots = RootCertStore::empty();
+
+        if matches!(self.roots, TlsRootPolicy::Bundled | TlsRootPolicy::Both) {
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        }
+
+        if matches!(self.roots, TlsRootPolicy::System | TlsRootPolicy::Both) {
+            for certificate in load_system_roots()? {
+                roots.add(certificate).map_err(|error| error.to_string())?;
+            }
+        }
+
+        if let Some(pem) = &self.ca {
+            let certificates = decode_pem_certificates(pem)?;
+            roots.add_parsable_certificates(certificates);
+        }
+
+        Ok(Arc::new(
+            builder.with_root_certificates(roots).with_no_client_auth(),
+        ))
+    }
 }
 
 /**
@@ -188,35 +340,12 @@ impl TlsStream {
         server_name: &str,
         config: &TlsConfig,
     ) -> io::Result<Self> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-        if let Some(pem) = &config.ca {
-            let certificates = decode_pem_certificates(pem)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-            roots.add_parsable_certificates(certificates);
-        }
-
-        let builder = ClientConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .map_err(|err| io::Error::other(err.to_string()))?;
-
-        let client_config = if config.insecure {
-            // The verification is disabled explicitly: the certificate is not checked.
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(NoVerification(provider)))
-                .with_no_client_auth()
-        } else {
-            builder.with_root_certificates(roots).with_no_client_auth()
-        };
+        let client_config = config.client_config()?;
 
         let name = ServerName::try_from(server_name.to_string())
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
 
-        let tls = ClientConnection::new(Arc::new(client_config), name)
+        let tls = ClientConnection::new(client_config, name)
             .map_err(|err| io::Error::other(err.to_string()))?;
 
         let mut stream = Self {

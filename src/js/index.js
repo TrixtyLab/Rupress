@@ -94,12 +94,12 @@ export { validateBody, validateRequest, collectFields, isFieldDescriptor } from 
 const require = createRequire(import.meta.url);
 
 /**
- * The prefix of the native binding of every supported platform.
+ * The prefix of the native binding of every platform recognized by the loader.
  *
- * A single published package ships one binary per platform (`win.node`,
- * `lin.node`, `mac.node`, ...) and the loader below picks the one that matches
- * the runtime, so installing the package on Windows never tries to load the
- * Linux or macOS build.
+ * Published packages ship `win.node` and `lin.node`; `mac.node` and the
+ * `-arm64` variants come from source builds. The loader below picks the file
+ * that matches the runtime, so installing the package on Windows never tries
+ * to load the Linux or macOS build.
  */
 const BINDING_PREFIX = {
   win32: 'win',
@@ -110,10 +110,10 @@ const BINDING_PREFIX = {
 /**
  * The architecture covered by the unprefixed binding of every platform.
  *
- * The build script publishes `mac.node` for Apple Silicon and `mac-x64.node`
- * for Intel (and, symmetrically, `win-arm64.node` / `lin-arm64.node` when those
- * builds are available). The unprefixed name is the fallback for the main
- * architecture of the platform.
+ * Published packages ship `win.node` and `lin.node` for x64. A source build on
+ * macOS produces `mac.node` for Apple Silicon and `mac-x64.node` for Intel;
+ * the unprefixed name is the fallback for the main architecture of the
+ * platform.
  */
 const PRIMARY_ARCH = {
   win32: 'x64',
@@ -183,10 +183,14 @@ const addon = loadAddon();
 
 /**
  * Safely parses JSON request body on demand to prevent memory bloat in V8.
+ *
+ * URL-encoded forms are decoded into a plain object, so the handlers do not have
+ * to parse them. A repeated key becomes an array, preserving every value.
  */
 function parseBody(rawBody, headers) {
   if (!rawBody) return null;
   const contentType = headers['content-type'] || headers['Content-Type'] || '';
+
   if (contentType.includes('application/json')) {
     try {
       return JSON.parse(rawBody);
@@ -194,6 +198,21 @@ function parseBody(rawBody, headers) {
       return rawBody;
     }
   }
+
+  if (contentType.includes('application/x-www-form-urlencoded')) {
+    const result = {};
+
+    for (const [key, value] of new URLSearchParams(rawBody)) {
+      if (Object.hasOwn(result, key)) {
+        result[key] = Array.isArray(result[key]) ? [...result[key], value] : [result[key], value];
+      } else {
+        result[key] = value;
+      }
+    }
+
+    return result;
+  }
+
   return rawBody;
 }
 
@@ -203,13 +222,20 @@ function parseBody(rawBody, headers) {
 function createContext(rawReq) {
   let parsedBody = undefined;
   let parsedJson = undefined;
+  const query = rawReq.query || {};
+  const queryAll = rawReq.queryAll ||
+    Object.fromEntries(Object.entries(query).map(([key, value]) => [key, [value]]));
 
   const ctx = {
     method: rawReq.method,
     path: rawReq.path,
+    /** The percent-decoded path, without the query string. */
+    pathname: rawReq.pathname || rawReq.path,
     params: rawReq.params || {},
+    query,
+    /** Every value of every query key, so repeated keys are not lost. */
+    queryAll,
     headers: rawReq.headers || {},
-    query: rawReq.query || {},
     user: rawReq.user || null,
 
     get rawBody() {
@@ -553,6 +579,7 @@ const RESERVED_SCHEMA_KEYS = new Set([
   'rpc',
   'actions',
   'static',
+  'staticOptions',
   'spa',
   'cache',
   'proxy',
@@ -606,7 +633,49 @@ function extractValidation(definition) {
     }
   }
 
-  return { schemas, options: definition.validation };
+  const options = definition.validation;
+
+  if (options !== undefined) {
+    if (!options || typeof options !== 'object' || Array.isArray(options)) {
+      throw new TypeError('Invalid "validation" option: expected an object.');
+    }
+
+    if (
+      options.status !== undefined &&
+      (!Number.isInteger(options.status) || options.status < 400 || options.status > 599)
+    ) {
+      throw new TypeError(
+        'Invalid "validation.status": expected an integer between 400 and 599.'
+      );
+    }
+
+    if (options.collectErrors !== undefined && typeof options.collectErrors !== 'boolean') {
+      throw new TypeError('Invalid "validation.collectErrors": expected a boolean.');
+    }
+  }
+
+  return { schemas, options };
+}
+
+/**
+ * Extracts the hooks of a route definition.
+ *
+ * @param {string} key Key of the declaration.
+ * @param {object} definition Route definition.
+ * @returns {{ before?: Function, after?: Function }} The hooks.
+ */
+function extractRouteHooks(key, definition) {
+  if (!definition || typeof definition !== 'object') {
+    return {};
+  }
+
+  for (const name of ['before', 'after']) {
+    if (definition[name] !== undefined && typeof definition[name] !== 'function') {
+      throw new TypeError(`Invalid route "${key}": the "${name}" hook must be a function.`);
+    }
+  }
+
+  return { before: definition.before, after: definition.after };
 }
 
 /**
@@ -668,6 +737,51 @@ const ROUTE_METHODS = new Set([
 ]);
 
 /**
+ * The verbs accepted inside a path object (`'/path': { GET, POST }`).
+ *
+ * `RPC` is excluded because it is only meaningful as a prefix of the key.
+ */
+const ROUTE_OBJECT_METHODS = new Set(
+  Array.from(ROUTE_METHODS).filter((method) => method !== 'RPC')
+);
+
+/**
+ * The keys accepted besides the verbs of a path object.
+ */
+const PATH_ROUTE_KEYS = new Set([
+  'fields',
+  'query',
+  'params',
+  'validation',
+  'auth',
+  'before',
+  'after'
+]);
+
+/**
+ * The keys accepted by a method-prefixed object (`'GET /path': { handler }`).
+ */
+const METHOD_ROUTE_KEYS = new Set([...PATH_ROUTE_KEYS, 'handler']);
+
+/**
+ * Throws when a route definition carries an option that is not part of the API.
+ *
+ * @param {string} key Key of the declaration.
+ * @param {object} definition Route definition.
+ * @param {Set<string>} allowed Allowed options.
+ */
+function assertKnownKeys(key, definition, allowed) {
+  for (const name of Object.keys(definition)) {
+    if (!allowed.has(name)) {
+      throw new TypeError(
+        `Invalid route "${key}": unknown option "${name}". ` +
+          `Allowed options: ${Array.from(allowed).join(', ')}.`
+      );
+    }
+  }
+}
+
+/**
  * Validates the declaration of a route.
  *
  * @param {string} key Key of the schema.
@@ -716,8 +830,31 @@ function translateSecurityOptions(security) {
     maxBodySizeBytes: security.maxBodySize,
     enableSecurityHeaders: security.headers !== false,
     auth: translateAuthOptions(security.auth),
-    tls: translateTlsOptions(security.tls)
+    tls: translateTlsOptions(security.tls),
+    trustProxy: translateTrustProxy(security.trustProxy)
   };
+}
+
+/**
+ * Translates the `trustProxy` option into the list expected by the native layer.
+ *
+ * @param {boolean|string|string[]|undefined} trustProxy Public option.
+ * @returns {string[]|undefined} Trusted proxies.
+ */
+function translateTrustProxy(trustProxy) {
+  if (trustProxy === undefined || trustProxy === null || trustProxy === false) {
+    return undefined;
+  }
+
+  if (trustProxy === true) {
+    console.warn(
+      '[server] WARNING: trustProxy accepts the client address from any proxy. ' +
+        'Only enable it behind a proxy you control.'
+    );
+    return ['*'];
+  }
+
+  return toArray(trustProxy);
 }
 
 /**
@@ -731,9 +868,18 @@ function translateTlsOptions(tls) {
     return undefined;
   }
 
+  const roots = tls.roots;
+
+  if (roots !== undefined && !['bundled', 'system', 'both'].includes(roots)) {
+    throw new TypeError(
+      `Invalid "security.tls.roots": "${roots}". Expected "bundled", "system" or "both".`
+    );
+  }
+
   return {
     insecure: tls.insecure === true,
-    ca: tls.ca
+    ca: tls.ca,
+    roots
   };
 }
 
@@ -810,7 +956,8 @@ function extractRouteAuth(definition) {
 
   return {
     permissions: toArray(auth.permissions),
-    anyOf: toArray(auth.anyOf)
+    anyOf: toArray(auth.anyOf),
+    public: auth.public === true
   };
 }
 
@@ -824,6 +971,263 @@ function internalErrorPayload(err, path) {
     message: String(err?.message || err || 'An unexpected error occurred'),
     path,
     timestamp: new Date().toISOString()
+  };
+}
+
+/**
+ * Translates the public CORS options into the native shape.
+ *
+ * `true` keeps the permissive default; an object restricts the origins, the
+ * methods, the headers and the credentials of the cross-origin requests.
+ *
+ * @param {boolean|object|undefined} cors Public option.
+ * @returns {{ enabled: boolean, options?: object }} Native configuration.
+ */
+function translateCorsOptions(cors) {
+  if (cors === undefined || cors === null || cors === false) {
+    return { enabled: false };
+  }
+
+  if (cors === true) {
+    return { enabled: true };
+  }
+
+  if (typeof cors !== 'object' || Array.isArray(cors)) {
+    throw new TypeError('Invalid "cors" option: expected a boolean or an object.');
+  }
+
+  if (cors.credentials !== undefined && typeof cors.credentials !== 'boolean') {
+    throw new TypeError('Invalid "cors.credentials": expected a boolean.');
+  }
+
+  if (
+    cors.maxAge !== undefined &&
+    (!Number.isInteger(cors.maxAge) || cors.maxAge < 0)
+  ) {
+    throw new TypeError('Invalid "cors.maxAge": expected a non-negative integer.');
+  }
+
+  return {
+    enabled: true,
+    options: {
+      origins: toArray(cors.origins ?? cors.origin),
+      methods: toArray(cors.methods),
+      headers: toArray(cors.headers),
+      credentials: cors.credentials === true,
+      maxAge: cors.maxAge
+    }
+  };
+}
+
+/**
+ * Validates the `staticOptions` of the schema.
+ *
+ * @param {object|undefined} options Public options.
+ * @returns {number|undefined} The maximum size of a static file.
+ */
+function translateStaticOptions(options) {
+  if (options === undefined || options === null) {
+    return undefined;
+  }
+
+  if (typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('Invalid "staticOptions": expected an object.');
+  }
+
+  const maxBytes = options.maxBytes;
+
+  if (maxBytes === undefined) {
+    return undefined;
+  }
+
+  if (!Number.isInteger(maxBytes) || maxBytes <= 0 || maxBytes > 0xffffffff) {
+    throw new TypeError(
+      'Invalid "staticOptions.maxBytes": expected an integer between 1 and 4294967295.'
+    );
+  }
+
+  return maxBytes;
+}
+
+/**
+ * Validates the cache policy of the static files.
+ *
+ * @param {object} cache Public options.
+ * @returns {{ maxAge?: number, immutableMaxAge?: number }} The native arguments.
+ */
+function translateCacheOptions(cache) {
+  if (!cache || typeof cache !== 'object' || Array.isArray(cache)) {
+    throw new TypeError('Invalid "cache" option: expected an object.');
+  }
+
+  const result = {};
+
+  for (const [name, value] of Object.entries(cache)) {
+    if (name !== 'maxAge' && name !== 'immutableMaxAge') {
+      throw new TypeError(`Invalid "cache" option: unknown option "${name}".`);
+    }
+
+    if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+      throw new TypeError(`Invalid "cache.${name}": expected a non-negative integer.`);
+    }
+
+    result[name] = value;
+  }
+
+  return result;
+}
+
+/**
+ * Translates the proxy routes into the shape expected by the native layer.
+ *
+ * A route can be a plain upstream URL or an object with `target` and `rewrite`.
+ * The rewrite replaces the matched prefix, so `''` strips it.
+ *
+ * @param {object} proxy Public routes.
+ * @returns {Array<{ prefix: string, upstream: string, rewrite?: string }>}
+ */
+function translateProxyRoutes(proxy) {
+  const routes = [];
+
+  for (const [prefix, value] of Object.entries(proxy)) {
+    if (typeof value === 'string') {
+      if (value.length === 0) {
+        throw new TypeError(`The proxy route "${prefix}" must point to an upstream URL.`);
+      }
+
+      routes.push({ prefix, upstream: value });
+      continue;
+    }
+
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new TypeError(
+        `The proxy route "${prefix}" must be an upstream URL or an object with "target".`
+      );
+    }
+
+    const upstream = value.target ?? value.upstream;
+
+    if (typeof upstream !== 'string' || upstream.length === 0) {
+      throw new TypeError(`The proxy route "${prefix}" must point to an upstream URL.`);
+    }
+
+    if (value.rewrite !== undefined) {
+      if (typeof value.rewrite !== 'string') {
+        throw new TypeError(`The rewrite of the proxy route "${prefix}" must be a string.`);
+      }
+
+      if (prefix === '*') {
+        throw new TypeError(
+          `The catch-all proxy route cannot use a rewrite: there is no prefix to replace.`
+        );
+      }
+
+      if (
+        (value.rewrite !== '' && !value.rewrite.startsWith('/')) ||
+        value.rewrite.includes('?') ||
+        value.rewrite.includes('#')
+      ) {
+        throw new TypeError(
+          `Invalid rewrite "${value.rewrite}" for the proxy route "${prefix}": ` +
+            `expected an empty path or one starting with "/".`
+        );
+      }
+    }
+
+    routes.push({ prefix, upstream, rewrite: value.rewrite });
+  }
+
+  return routes;
+}
+
+/**
+ * Builds the dispatcher shared by `serve()` and `App`.
+ *
+ * It runs the global and the route hooks, validates the request and normalizes
+ * whatever the handler returns.
+ *
+ * @param {object} native Native application.
+ * @param {Function} handler Route handler.
+ * @param {object|null} validation Declarative validation descriptor.
+ * @param {object} [options] Hooks of the route.
+ * @returns {Function} The dispatcher called by the native layer.
+ */
+function buildDispatcher(native, handler, validation, options = {}) {
+  const beforeHooks = [
+    ...(Array.isArray(options.before) ? options.before : []),
+    ...(typeof options.routeBefore === 'function' ? [options.routeBefore] : [])
+  ];
+  const afterHooks = [
+    ...(typeof options.routeAfter === 'function' ? [options.routeAfter] : []),
+    ...(Array.isArray(options.after) ? options.after : [])
+  ];
+
+  return async (payload) => {
+    const { id, request } = payload;
+    const ctx = createContext(request);
+
+    try {
+      for (const hook of beforeHooks) {
+        const early = await hook(ctx);
+
+        if (early !== undefined && early !== null) {
+          native.respond(id, await normalizeResponse(early, ctx.path));
+          return;
+        }
+      }
+
+      // The declarative schemas are validated before the handler runs, so the
+      // application only receives requests that match the declared contract.
+      // The validated values are assigned back to the context; the request itself
+      // is never mutated.
+      if (validation?.schemas) {
+        const schemas = BODY_METHODS.has(ctx.method)
+          ? validation.schemas
+          : { ...validation.schemas, fields: undefined };
+
+        const validated = validateRequest(
+          schemas,
+          { body: ctx.body, query: ctx.query, params: ctx.params },
+          validation.options
+        );
+
+        ctx.body = validated.body;
+        ctx.query = validated.query;
+        ctx.params = validated.params;
+      }
+
+      let result = await handler(ctx);
+
+      for (const hook of afterHooks) {
+        const modified = await hook(result, ctx);
+
+        if (modified !== undefined) {
+          result = modified;
+        }
+      }
+
+      native.respond(id, await normalizeResponse(result, ctx.path));
+    } catch (err) {
+      if (err instanceof HttpError) {
+        if (err.status >= 500) {
+          reportServerError(err.status, err.title, err.message, ctx.path);
+        }
+        native.respond(id, formatNativeResponse(
+          err.status,
+          { 'content-type': 'application/json', ...err.headers },
+          JSON.stringify(err.toJSON(ctx.path))
+        ));
+      } else if (err instanceof HttpResponse) {
+        native.respond(id, await normalizeResponse(err, ctx.path));
+      } else {
+        reportUnexpectedError(err, ctx.path);
+        native.respond(id, formatNativeResponse(
+          500,
+          { 'content-type': 'application/json' },
+          JSON.stringify(internalErrorPayload(err, ctx.path))
+        ));
+      }
+    }
   };
 }
 
@@ -876,8 +1280,14 @@ export async function serve(optionsOrPort, maybeSchema) {
     nativeApp.setSecurity(translateSecurityOptions(schema.security));
   }
 
-  if (schema.cors) {
-    nativeApp.setCors(true);
+  const corsConfig = translateCorsOptions(schema.cors);
+  if (corsConfig.enabled) {
+    nativeApp.setCors(corsConfig.enabled, corsConfig.options);
+  }
+
+  const staticMaxBytes = translateStaticOptions(schema.staticOptions);
+  if (staticMaxBytes !== undefined) {
+    nativeApp.setStaticLimit(staticMaxBytes);
   }
 
   if (schema.static) {
@@ -904,88 +1314,29 @@ export async function serve(optionsOrPort, maybeSchema) {
 
   // Cache policy of the static files.
   if (schema.cache && typeof schema.cache === 'object') {
-    nativeApp.setCachePolicy(schema.cache.maxAge, schema.cache.immutableMaxAge);
+    const cache = translateCacheOptions(schema.cache);
+    nativeApp.setCachePolicy(cache.maxAge, cache.immutableMaxAge);
   }
 
   // Requests delegated to another server (the Vite dev server, for instance).
   if (schema.proxy && typeof schema.proxy === 'object') {
-    const routes = [];
-
-    for (const [prefix, upstream] of Object.entries(schema.proxy)) {
-      if (typeof upstream !== 'string' || upstream.length === 0) {
-        throw new TypeError(`The proxy route "${prefix}" must point to an upstream URL.`);
-      }
-      routes.push({ prefix, upstream });
-    }
+    const routes = translateProxyRoutes(schema.proxy);
 
     if (routes.length > 0) {
       nativeApp.setProxy(routes);
     }
   }
 
-  function createDispatcher(handler, validation) {
-    return async (payload) => {
-      const { id, request } = payload;
-      const ctx = createContext(request);
+  const globalBefore = beforeHook ? [beforeHook] : [];
+  const globalAfter = afterHook ? [afterHook] : [];
 
-      try {
-        if (beforeHook) {
-          const early = await beforeHook(ctx);
-          if (early !== undefined && early !== null) {
-            const normalizedEarly = await normalizeResponse(early, ctx.path);
-            nativeApp.respond(id, normalizedEarly);
-            return;
-          }
-        }
-
-        // The declarative schemas are validated before the handler runs, so the
-        // application only receives requests that match the declared contract.
-        // The body schema only applies to the methods that carry a body.
-        if (validation?.schemas) {
-          const schemas = BODY_METHODS.has(ctx.method)
-            ? validation.schemas
-            : { ...validation.schemas, fields: undefined };
-
-          validateRequest(schemas, {
-            body: ctx.body,
-            query: ctx.query,
-            params: ctx.params
-          }, validation.options);
-        }
-
-        let result = await handler(ctx);
-        if (afterHook) {
-          const modified = await afterHook(result, ctx);
-          if (modified !== undefined) {
-            result = modified;
-          }
-        }
-
-        const normalized = await normalizeResponse(result, ctx.path);
-        nativeApp.respond(id, normalized);
-      } catch (err) {
-        if (err instanceof HttpError) {
-          if (err.status >= 500) {
-            reportServerError(err.status, err.title, err.message, ctx.path);
-          }
-          nativeApp.respond(id, formatNativeResponse(
-            err.status,
-            { 'content-type': 'application/json', ...err.headers },
-            JSON.stringify(err.toJSON(ctx.path))
-          ));
-        } else if (err instanceof HttpResponse) {
-          const normalized = await normalizeResponse(err, ctx.path);
-          nativeApp.respond(id, normalized);
-        } else {
-          reportUnexpectedError(err, ctx.path);
-          nativeApp.respond(id, formatNativeResponse(
-            500,
-            { 'content-type': 'application/json' },
-            JSON.stringify(internalErrorPayload(err, ctx.path))
-          ));
-        }
-      }
-    };
+  function createDispatcher(handler, validation, hooks) {
+    return buildDispatcher(nativeApp, handler, validation, {
+      before: globalBefore,
+      after: globalAfter,
+      routeBefore: hooks?.before,
+      routeAfter: hooks?.after
+    });
   }
 
   const rpcMap = schema.rpc || schema.actions;
@@ -995,10 +1346,11 @@ export async function serve(optionsOrPort, maybeSchema) {
       if (typeof handler === 'function') {
         const rpcPath = `/rpc/${actionName}`;
         const validation = extractValidation(actionHandler);
+        const hooks = extractRouteHooks(`RPC ${actionName}`, actionHandler);
         const rpcDispatcher = createDispatcher((ctx) => {
           const input = ctx.method === 'GET' ? ctx.query : (ctx.body ?? ctx.query ?? {});
           return handler(input, ctx);
-        }, validation);
+        }, validation, hooks);
         nativeApp.registerRoute('POST', rpcPath, rpcDispatcher);
         nativeApp.registerRoute('GET', rpcPath, rpcDispatcher);
       }
@@ -1016,41 +1368,94 @@ export async function serve(optionsOrPort, maybeSchema) {
       validateRoute(key, method, routePath);
 
       if (method === 'RPC') {
+        if (typeof value !== 'function') {
+          throw new TypeError(`Invalid route "${key}": RPC routes need a function handler.`);
+        }
+
         const rpcDispatcher = createDispatcher((ctx) => {
           const input = ctx.method === 'GET' ? ctx.query : (ctx.body ?? ctx.query ?? {});
           return value(input, ctx);
         });
         nativeApp.registerRoute('POST', routePath, rpcDispatcher);
         nativeApp.registerRoute('GET', routePath, rpcDispatcher);
-      } else if (typeof value === 'object' && value !== null && typeof value.handler === 'function') {
+      } else if (typeof value === 'function') {
+        nativeApp.registerRoute(method, routePath, createDispatcher(value));
+      } else if (value && typeof value === 'object' && !Array.isArray(value)) {
         // 'POST /path': { fields, query, params, auth, handler }
-        const { permissions, anyOf } = extractRouteAuth(value);
+        assertKnownKeys(key, value, METHOD_ROUTE_KEYS);
+
+        if (typeof value.handler !== 'function') {
+          throw new TypeError(
+            `Invalid route "${key}": the "handler" option must be a function.`
+          );
+        }
+
+        const { permissions, anyOf, public: isPublic } = extractRouteAuth(value);
+        const hooks = extractRouteHooks(key, value);
         nativeApp.registerRoute(
           method,
           routePath,
-          createDispatcher(value.handler, extractValidation(value)),
+          createDispatcher(value.handler, extractValidation(value), hooks),
           permissions,
-          anyOf
+          anyOf,
+          isPublic
         );
       } else {
-        nativeApp.registerRoute(method, routePath, createDispatcher(value));
+        throw new TypeError(
+          `Invalid route "${key}": the handler must be a function or an object with a handler.`
+        );
       }
-    } else if (key.startsWith('/') && typeof value === 'object' && value !== null) {
+    } else if (
+      key.startsWith('/') &&
+      typeof value === 'object' &&
+      value !== null &&
+      !Array.isArray(value)
+    ) {
       // '/path': { fields, query, params, auth, GET, POST }
-      const validation = extractValidation(value);
-      const { permissions, anyOf } = extractRouteAuth(value);
-
-      for (const [subVerb, subHandler] of Object.entries(value)) {
-        if (typeof subHandler === 'function') {
-          const method = subVerb.toUpperCase();
-          nativeApp.registerRoute(
-            method,
-            key,
-            createDispatcher(subHandler, validation),
-            permissions,
-            anyOf
+      for (const name of Object.keys(value)) {
+        if (!PATH_ROUTE_KEYS.has(name) && !ROUTE_OBJECT_METHODS.has(name.toUpperCase())) {
+          throw new TypeError(
+            `Invalid route "${key}": unknown option "${name}". Allowed options: ` +
+              `${Array.from(PATH_ROUTE_KEYS).join(', ')} and the HTTP methods ` +
+              `(${Array.from(ROUTE_OBJECT_METHODS).join(', ')}).`
           );
         }
+      }
+
+      const validation = extractValidation(value);
+      const { permissions, anyOf, public: isPublic } = extractRouteAuth(value);
+      const hooks = extractRouteHooks(key, value);
+      let registered = 0;
+
+      for (const [subVerb, subHandler] of Object.entries(value)) {
+        const method = subVerb.toUpperCase();
+
+        if (!ROUTE_OBJECT_METHODS.has(method)) {
+          continue;
+        }
+
+        if (typeof subHandler !== 'function') {
+          throw new TypeError(
+            `Invalid route "${key}": the method "${subVerb}" must have a function handler.`
+          );
+        }
+
+        nativeApp.registerRoute(
+          method,
+          key,
+          createDispatcher(subHandler, validation, hooks),
+          permissions,
+          anyOf,
+          isPublic
+        );
+        registered += 1;
+      }
+
+      if (registered === 0) {
+        throw new TypeError(
+          `Invalid route "${key}": declare at least one HTTP method ` +
+            `(${Array.from(ROUTE_OBJECT_METHODS).join(', ')}).`
+        );
       }
     } else if (key.startsWith('/') && typeof value === 'function') {
       nativeApp.registerRoute('GET', key, createDispatcher(value));
@@ -1077,7 +1482,15 @@ export async function serve(optionsOrPort, maybeSchema) {
     port: actualPort,
     host,
     url: `http://${urlHost}:${actualPort}`,
-    native: nativeApp
+    native: nativeApp,
+    /**
+     * Stops the server and resolves with `{ drained, active }`.
+     *
+     * @param {number} [timeoutMs] Time allowed for the active connections.
+     */
+    close(timeoutMs) {
+      return nativeApp.close(timeoutMs);
+    }
   };
 }
 
@@ -1087,103 +1500,166 @@ export async function serve(optionsOrPort, maybeSchema) {
 export class App {
   constructor() {
     this._native = new addon.App();
+    this._staticRoots = [];
+    this._beforeHooks = [];
+    this._afterHooks = [];
   }
 
-  _wrap(handler, options = {}) {
+  /**
+   * Registers a route with the shared dispatcher.
+   *
+   * @param {string} method HTTP method.
+   * @param {string} path Path of the route.
+   * @param {Function} handler Route handler.
+   * @param {object} [options] Validation, authentication and hooks.
+   */
+  _register(method, path, handler, options = {}) {
     const validation = extractValidation(options);
+    const auth = extractRouteAuth(options);
+    const hooks = extractRouteHooks(`${method} ${path}`, options);
 
-    return async (payload) => {
-      const { id, request } = payload;
-      const ctx = createContext(request);
-      try {
-        if (validation) {
-          // The body schema only applies to the methods that carry a body.
-          const schemas = BODY_METHODS.has(ctx.method)
-            ? validation.schemas
-            : { ...validation.schemas, fields: undefined };
-
-          validateRequest(schemas, {
-            body: ctx.body,
-            query: ctx.query,
-            params: ctx.params
-          }, validation.options);
-        }
-
-        let res = await handler(ctx);
-        const normalized = await normalizeResponse(res, ctx.path);
-        this._native.respond(id, normalized);
-      } catch (err) {
-        if (err instanceof HttpError) {
-          if (err.status >= 500) {
-            reportServerError(err.status, err.title, err.message, ctx.path);
-          }
-          this._native.respond(id, formatNativeResponse(
-            err.status,
-            { 'content-type': 'application/json', ...err.headers },
-            JSON.stringify(err.toJSON(ctx.path))
-          ));
-        } else if (err instanceof HttpResponse) {
-          const normalized = await normalizeResponse(err, ctx.path);
-          this._native.respond(id, normalized);
-        } else {
-          reportUnexpectedError(err, ctx.path);
-          this._native.respond(id, formatNativeResponse(
-            500,
-            { 'content-type': 'application/json' },
-            JSON.stringify(internalErrorPayload(err, ctx.path))
-          ));
-        }
-      }
-    };
+    this._native.registerRoute(
+      method,
+      path,
+      buildDispatcher(this._native, handler, validation, {
+        before: this._beforeHooks,
+        after: this._afterHooks,
+        routeBefore: hooks.before,
+        routeAfter: hooks.after
+      }),
+      auth.permissions,
+      auth.anyOf,
+      auth.public
+    );
   }
 
   get(path, handler, options) {
-    this._native.get(path, this._wrap(handler, options), options?.auth?.permissions, options?.auth?.anyOf);
+    this._register('GET', path, handler, options);
     return this;
   }
 
   post(path, handler, options) {
-    this._native.post(path, this._wrap(handler, options), options?.auth?.permissions, options?.auth?.anyOf);
+    this._register('POST', path, handler, options);
     return this;
   }
 
   put(path, handler, options) {
-    this._native.put(path, this._wrap(handler, options), options?.auth?.permissions, options?.auth?.anyOf);
+    this._register('PUT', path, handler, options);
     return this;
   }
 
   delete(path, handler, options) {
-    this._native.delete(path, this._wrap(handler, options), options?.auth?.permissions, options?.auth?.anyOf);
+    this._register('DELETE', path, handler, options);
     return this;
   }
 
   patch(path, handler, options) {
-    this._native.patch(path, this._wrap(handler, options), options?.auth?.permissions, options?.auth?.anyOf);
+    this._register('PATCH', path, handler, options);
     return this;
   }
 
   head(path, handler, options) {
-    this._native.registerRoute('HEAD', path, this._wrap(handler, options), options?.auth?.permissions, options?.auth?.anyOf);
+    this._register('HEAD', path, handler, options);
     return this;
   }
 
   options(path, handler, options) {
-    this._native.registerRoute('OPTIONS', path, this._wrap(handler, options), options?.auth?.permissions, options?.auth?.anyOf);
+    this._register('OPTIONS', path, handler, options);
     return this;
   }
 
   all(path, handler, options) {
-    this._native.all(path, this._wrap(handler, options), options?.auth?.permissions, options?.auth?.anyOf);
+    this._register('ALL', path, handler, options);
     return this;
   }
 
   static(prefix, dir) {
+    validateStaticDirectory(dir);
     this._native.addStatic(prefix, dir);
+    this._staticRoots.push({ prefix, dir });
     return this;
   }
 
-  cors(enabled = true) {
-    this._native.setCors(enabled);
+  /**
+   * Serves the entry point of a single page application when no route matches.
+   *
+   * @param {boolean|string} [value] `true` uses `<static>/index.html`.
+   */
+  spa(value = true) {
+    this._native.setSpaFallback(resolveSpaFallback(value, this._staticRoots));
+    return this;
+  }
+
+  cache(options) {
+    const cache = translateCacheOptions(options);
+    this._native.setCachePolicy(cache.maxAge, cache.immutableMaxAge);
+    return this;
+  }
+
+  staticOptions(options) {
+    const maxBytes = translateStaticOptions(options);
+
+    if (maxBytes === undefined) {
+      throw new TypeError('Invalid "staticOptions": the "maxBytes" option is required.');
+    }
+
+    this._native.setStaticLimit(maxBytes);
+    return this;
+  }
+
+  proxy(routes) {
+    const parsed = translateProxyRoutes(routes || {});
+
+    if (parsed.length > 0) {
+      this._native.setProxy(parsed);
+    }
+
+    return this;
+  }
+
+  notFound(handler) {
+    if (typeof handler !== 'function') {
+      throw new TypeError('The "notFound" handler must be a function.');
+    }
+
+    this._native.setFallback(buildDispatcher(this._native, handler, null, {
+      before: this._beforeHooks,
+      after: this._afterHooks
+    }));
+    return this;
+  }
+
+  before(hook) {
+    if (typeof hook !== 'function') {
+      throw new TypeError('The "before" hook must be a function.');
+    }
+
+    this._beforeHooks.push(hook);
+    return this;
+  }
+
+  after(hook) {
+    if (typeof hook !== 'function') {
+      throw new TypeError('The "after" hook must be a function.');
+    }
+
+    this._afterHooks.push(hook);
+    return this;
+  }
+
+  cors(enabled = true, options) {
+    if (enabled && typeof enabled === 'object' && !Array.isArray(enabled)) {
+      options = enabled;
+      enabled = true;
+    }
+
+    if (enabled === false) {
+      this._native.setCors(false);
+      return this;
+    }
+
+    const config = options === undefined ? translateCorsOptions(true) : translateCorsOptions(options);
+    this._native.setCors(true, config.options);
     return this;
   }
 
@@ -1201,6 +1677,16 @@ export class App {
    */
   listen(port, host) {
     return this._native.listen(validatePort(port), host);
+  }
+
+  /**
+   * Stops the server and resolves with `{ drained, active }`.
+   *
+   * @param {number} [timeoutMs] Time allowed for the active connections.
+   * @returns {Promise<{ drained: boolean, active: number }>}
+   */
+  close(timeoutMs) {
+    return this._native.close(timeoutMs);
   }
 }
 

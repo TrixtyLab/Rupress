@@ -10,11 +10,11 @@ import { execSync } from 'node:child_process';
  *
  *   1. `cargo build` compiles the native module (debug or release profile).
  *   2. The compiled library is copied into a platform-specific file:
- *      `win.node`, `lin.node`, `mac.node`, `mac-x64.node`, ...
+ *      `win.node`, `lin.node`, `mac.node`, ...
  *   3. The JavaScript sources living in `src/js` are copied into `dist`.
  *
- * The bindings are platform specific because one published package carries all
- * of them: `src/js/index.js` selects the right file at runtime. This is what
+ * The bindings are platform specific because one package can carry several of
+ * them: `src/js/index.js` selects the right file at runtime. This is what
  * keeps a Windows install from loading the Linux or the macOS binary.
  *
  * `--js-only` assembles the JavaScript layer without compiling. The publish
@@ -68,8 +68,8 @@ const LIBRARY_NAMES = {
 };
 
 /**
- * The bindings a publishable package must contain. Intel macOS is an extra
- * binary built from the same macOS runner.
+ * The bindings a publishable package must contain. Windows x64 and Linux x64
+ * are the supported published platforms; macOS is not built by the CI.
  */
 const REQUIRED_PLATFORM_BINDINGS = [
   'win.node', 

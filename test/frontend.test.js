@@ -1,6 +1,7 @@
 import http from 'node:http';
 import net from 'node:net';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '../dist/index.js';
@@ -12,6 +13,9 @@ fs.mkdirSync(path.join(spaDir, 'assets'), { recursive: true });
 fs.writeFileSync(path.join(spaDir, 'index.html'), '<!doctype html><div id="root">SPA</div>');
 fs.writeFileSync(path.join(spaDir, 'assets', 'index-a1B2c3D4.js'), 'console.log("app")');
 fs.writeFileSync(path.join(spaDir, 'favicon.ico'), 'ICO');
+fs.writeFileSync(path.join(spaDir, '.env'), 'SECRET=1');
+fs.mkdirSync(path.join(spaDir, '.git'), { recursive: true });
+fs.writeFileSync(path.join(spaDir, '.git', 'config'), 'SECRET_GIT');
 
 let passCount = 0;
 let failCount = 0;
@@ -93,6 +97,56 @@ async function runTests() {
     const res = await get(`${prod.url}/api/hello`);
     assert(res.status === 200, `Unexpected status: ${res.status}`);
     assert((await res.json()).from === 'rust', 'The route did not answer');
+  });
+
+  console.log('\n--- Security: hidden files and the static size limit ---');
+
+  await check('A dotfile is not served through an encoded path', async () => {
+    const res = await get(`${prod.url}/%2eenv`);
+    assert(res.status === 404, `Unexpected status: ${res.status}`);
+    assert(!(await res.text()).includes('SECRET'), 'The dotfile was served');
+  });
+
+  await check('A dotfile is not served directly', async () => {
+    const res = await get(`${prod.url}/.env`);
+    assert(res.status === 404, `Unexpected status: ${res.status}`);
+    assert(!(await res.text()).includes('SPA'), 'The SPA fallback answered a dotfile');
+  });
+
+  await check('A hidden directory is not served', async () => {
+    const res = await get(`${prod.url}/.git/config`);
+    assert(res.status === 404, `Unexpected status: ${res.status}`);
+    assert(!(await res.text()).includes('SECRET_GIT'), 'The hidden directory was served');
+  });
+
+  await check('A dotfile is rejected without the SPA fallback', async () => {
+    const plainStatic = await serve(0, { static: spaDir });
+    const res = await get(`${plainStatic.url}/%2eenv`);
+    assert(res.status === 404, `Unexpected status: ${res.status}`);
+  });
+
+  await check('A traversal attempt does not escape the static root', async () => {
+    const res = await get(`${prod.url}/%2e%2e%2fpackage.json`);
+    assert(res.status === 404, `Unexpected status: ${res.status}`);
+    assert(!(await res.text()).includes('"name"'), 'A file outside the root was served');
+  });
+
+  const bigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rupress-static-'));
+  fs.writeFileSync(path.join(bigDir, 'index.html'), 'BIG-INDEX');
+  fs.writeFileSync(path.join(bigDir, 'big.bin'), Buffer.alloc(33 * 1024 * 1024));
+
+  const bigSpa = await serve(0, { static: bigDir, spa: true });
+  const bigPlain = await serve(0, { static: bigDir });
+
+  await check('An oversized static file answers 413 with the SPA fallback', async () => {
+    const res = await get(`${bigSpa.url}/big.bin`);
+    assert(res.status === 413, `Unexpected status: ${res.status}`);
+    assert((await res.text()).includes('maximum size'), 'Unexpected body');
+  });
+
+  await check('An oversized static file answers 413 without the SPA fallback', async () => {
+    const res = await get(`${bigPlain.url}/big.bin`);
+    assert(res.status === 413, `Unexpected status: ${res.status}`);
   });
 
   console.log('\n--- Development: proxy to the Vite dev server ---');
@@ -272,6 +326,8 @@ const wsUpstreamPort = wsUpstream.address().port;
     assert(answer.includes('403 Forbidden'), 'The status of the upstream was not forwarded');
     assert(answer.includes('no upgrades'), 'The body of the upstream was not forwarded');
   });
+
+  fs.rmSync(bigDir, { recursive: true, force: true });
 
   console.log(`\n========================================`);
   console.log(`Summary: ${passCount} passed, ${failCount} failed.`);

@@ -2,15 +2,14 @@
 
 ## Requirements
 
-- **Node.js 18** or newer.
-- **pnpm** (or npm).
+- **Node.js 26** or newer.
+- **pnpm**. The `devEngines` configuration of the repository requires it; npm still works to
+  consume the published package.
 - **Rust** with the stable toolchain and the target of the platform:
 
 ```bash
 rustup target add x86_64-pc-windows-msvc   # Windows
 rustup target add x86_64-unknown-linux-gnu # Linux
-rustup target add aarch64-apple-darwin      # macOS (Apple Silicon)
-rustup target add x86_64-apple-darwin       # macOS (Intel)
 ```
 
 ---
@@ -45,12 +44,12 @@ The build script accepts a target triple:
 
 ```bash
 node ./scripts/build.js --release --target x86_64-unknown-linux-gnu
-node ./scripts/build.js --release --target aarch64-apple-darwin
-node ./scripts/build.js --release --target x86_64-apple-darwin
+node ./scripts/build.js --release --target aarch64-unknown-linux-gnu
+node ./scripts/build.js --release --target aarch64-pc-windows-msvc
 ```
 
-The name of the library is resolved from the target (`server.dll`, `libserver.so`,
-`libserver.dylib`) and the result is copied to a platform-specific binding:
+The name of the library is resolved from the target (`server.dll`, `libserver.so`) and the result
+is copied to a platform-specific binding:
 
 | Platform | Architecture | Output                |
 | -------- | ------------ | --------------------- |
@@ -58,18 +57,15 @@ The name of the library is resolved from the target (`server.dll`, `libserver.so
 | Windows  | arm64        | `dist/win-arm64.node` |
 | Linux    | x64          | `dist/lin.node`       |
 | Linux    | arm64        | `dist/lin-arm64.node` |
-| macOS    | arm64        | `dist/mac.node`       |
-| macOS    | x64          | `dist/mac-x64.node`   |
 
 The JavaScript loader (`src/js/index.js`) resolves the file that matches
-`process.platform` and `process.arch` at runtime, so a single package can contain every
-platform. `pnpm build:js` copies only the JavaScript layer, and
-`pnpm build:js --require-all` (the `prepack` hook) also verifies that `win.node`, `lin.node`,
-`mac.node` and `mac-x64.node` are all present.
+`process.platform` and `process.arch` at runtime, so a single package can contain several
+bindings. `pnpm build:js` copies only the JavaScript layer, and
+`pnpm build:js --require-all` (the `prepack` hook) also verifies that `win.node` and `lin.node`
+are present. macOS builds are currently disabled.
 
-The `.github/workflows/build.yml` workflow compiles and tests the project on **Linux, macOS and
-Windows**, builds both macOS architectures on the same runner and merges the binaries of every
-platform into a single package.
+The `.github/workflows/build.yml` workflow compiles and tests the project on **Windows and
+Linux**, and merges the binaries of both platforms into a single package.
 
 ---
 
@@ -83,20 +79,23 @@ pnpm test:protocol        # one suite
 The runner (`test/run.js`) executes every suite and summarizes the result:
 
 ```
-Suites: 9/9 passed
-Tests:  375 passed, 0 failed
+Suites: 10/10 passed
+Tests:  <n> passed, 0 failed
 ```
+
+The runner prints the exact number of tests; it grows as the suite is extended.
 
 | File                         | Covers                                                                                                                                                                                                                            |
 | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `test/api.test.js`           | The public exports, the hierarchy of the status classes, the metadata of the package, the build output, the type declarations and the workflows.                                                                                  |
-| `test/config.test.js`        | The detection of the misconfigurations: invalid ports, invalid routes, duplicated routes, missing directories, invalid schemas, invalid upstreams and the warnings of the configuration.                                          |
+| `test/config.test.js`        | The detection of the misconfigurations: invalid ports, invalid routes (including nested verbs, unknown options and unknown field types), duplicated routes, missing directories, invalid schemas, invalid upstreams and the warnings of the configuration. |
 | `test/protocol.test.js`      | The HTTP protocol: the methods, CORS, the bodies, the chunked encoding, `100-continue`, the MIME types, the malformed requests and the limits of the connection.                                                                  |
 | `test/auth.test.js`          | The complete matrix of the authentication: API keys, JWT (including the `alg: none` attack, the tampered payload and the expired tokens), the permissions of the routes and the anonymous access.                                 |
 | `test/validation.test.js`    | The complete matrix of the declarative validation: every type, the required fields, the defaults, the constraints, the nested schemas, the custom messages and the delegated statuses.                                            |
 | `test/http_statuses.test.js` | The five HTTP categories, the registry, the helpers and the routing with parameters.                                                                                                                                              |
 | `test/regressions.test.js`   | The regressions: the decoding of the query and the parameters, the static files and the traversal blocking, the normalization of the headers, the invalid status, the ephemeral port, the rate limit and the startup validations. |
-| `test/frontend.test.js`      | The SPA fallback, the cache policy, the proxy to a dev server and the WebSocket tunnel.                                                                                                                                           |
+| `test/frontend.test.js`      | The SPA fallback, the cache policy, the dotfile blocking, the 32 MB static limit, the proxy to a dev server and the WebSocket tunnel.                                                                                             |
+| `test/features.test.js`      | The extensions: `ETag`/`304`/`Last-Modified`, `Range`/`206`/`416`, the nested `index.html`, `.well-known`, the configurable static limit, the proxy rewrites and timeouts, `X-Forwarded-For`, the configurable CORS, the public routes, the per-route hooks, the URL-encoded forms, `pathname`/`queryAll`, the `App` parity and `close()`, `patternFlags`, `collectErrors`, the non-mutating validation and `trustProxy`. |
 | `test/security.test.js`      | The API keys, the route permissions, the rate limit per key and the HTTPS proxy.                                                                                                                                                  |
 
 Every suite starts real servers on **ephemeral ports** and uses `fetch` and `node:http` as
@@ -157,19 +156,19 @@ pnpm test
 
 ## Publishing
 
-The package is published in **GitHub Packages** by the `Publish` workflow (`.github/workflows/
-publish.yml`), which runs on every `v*` tag and can also be triggered manually:
+The package is published in **GitHub Packages** and **npmjs** by the `Publish` workflow
+(`.github/workflows/publish.yml`), which runs on every `v*` tag and can also be triggered
+manually:
 
 ```bash
 git tag v1.0.0
 git push origin v1.0.0
 ```
 
-The workflow builds the addon on Windows, Linux and macOS (both macOS architectures), merges the
-binaries into a single `dist/`, runs the tests and publishes the package with a provenance
-attestation. The npmjs release is staged and only becomes installable after a maintainer
-approves it with 2FA. The registry, the scope and the permissions are declared in `package.json`
-(`publishConfig`) and in the workflow.
+The workflow builds the addon on **Windows and Linux**, merges the binaries into a single
+`dist/`, runs the tests and publishes the package with a provenance attestation. The npmjs
+release is staged and only becomes installable after a maintainer approves it with 2FA. The
+registry, the scope and the permissions are declared in the workflow.
 
 > GitHub Packages only accepts scoped packages, so the name of the package is
 > `'@trixtylab/rupress'` and the scope must match the owner of the repository.
@@ -211,7 +210,7 @@ npm deprecate "@trixtylab/rupress@<1.0.7" \
   --registry https://registry.npmjs.org
 ```
 
-To publish a tarball locally, all the platform binaries must be present in `dist/`:
+To publish a tarball locally, the platform binaries must be present in `dist/`:
 
 ```bash
 pnpm build:release                                          # current platform
@@ -219,11 +218,10 @@ pnpm build:js --require-all                                 # assemble + verify
 pnpm pack --pack-destination ./release
 ```
 
-The `prepack` hook runs the JavaScript assembly and fails when `win.node`, `lin.node`,
-`mac.node` or `mac-x64.node` is missing, so an incomplete package cannot be published by
-accident.
+The `prepack` hook runs the JavaScript assembly and fails when `win.node` or `lin.node` is
+missing, so an incomplete package cannot be published by accident.
 
-To publish somewhere else (npmjs, for instance) the registry can be overridden:
+To publish to another registry, the registry can be overridden:
 
 ```bash
 pnpm publish --registry https://registry.npmjs.org --access public
@@ -241,7 +239,7 @@ Run "pnpm build" (or "pnpm build:release") to compile it.
 ```
 
 Build the project: `pnpm build`. The generated name depends on the platform: `win.node` on
-Windows, `lin.node` on Linux and `mac.node` (or `mac-x64.node` on Intel) on macOS.
+Windows and `lin.node` on Linux (with `-arm64` when compiling for that architecture).
 
 ### `EBUSY` while recompiling
 

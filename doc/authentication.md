@@ -44,11 +44,15 @@ apiKeys: {
 }
 ```
 
-The comparison is done in **constant time**, so it cannot be timed to guess a key.
+The comparison is done in **constant time**, so it cannot be timed to guess a key. The keys are
+indexed by their SHA-256 digest, so the raw secrets are never kept in memory and the lookup is
+O(1) regardless of how many keys are declared.
 
 ### Requests without credentials
 
-By default every request needs a credential. To allow anonymous access:
+By default every request needs a credential. The layer is **global**: it also protects the static
+files, the proxy routes, the SPA fallback and the default `404`. The CORS preflight is answered
+before the authentication check. To allow anonymous access:
 
 ```js
 auth: {
@@ -58,6 +62,23 @@ auth: {
 ```
 
 The anonymous requests reach the handlers with `ctx.user === null`.
+
+### Public routes
+
+`allowAnonymous` opens the **whole** server. A single route can opt out of the global layer
+instead:
+
+```js
+'/health': {
+  auth: { public: true },
+  GET: () => ({ ok: true })
+}
+```
+
+The requests without credentials are accepted (with `ctx.user === null`), but a forged or
+expired credential is still rejected with `401`: the route never ignores a credential that was
+sent. A route with `public: true` can also declare `permissions`; a valid identity that lacks
+them still gets `403`.
 
 ---
 
@@ -193,9 +214,9 @@ rateLimit: { max: 100, windowSecs: 10, keyBy: ['x-api-key', 'authorization'] }
 The credential is **hashed** before being used as the key of the limiter, so the raw secret is
 never kept in memory and the size of the key is bounded no matter how long the header is.
 
-> The identity of the rate limit is **not** taken from a header the client can forge freely
-> unless you configure it: with `keyBy: 'x-api-key'` anyone can send a different key to get a
-> new quota. Use it with the authentication layer enabled, so the key is verified first.
+> The rate limit runs **before** authentication, so an invalid key still gets its own bucket:
+> rotating the header mints a new quota. `keyBy` reduces the sharing between legitimate users
+> behind the same NAT; it does not replace a limiter at the edge.
 
 ---
 
@@ -213,7 +234,9 @@ app.post("/users", ({ body, user }) => ({ created: body, by: user.name }), {
 
 - The API keys and the JWT secret live in the configuration of the process: rotate them with
   the usual secret management of your platform.
-- The verification is constant time, but the **list of API keys is compared one by one**: with
-  thousands of keys the verification gets slower. For a large number of identities use JWT.
+- The API keys are hashed at startup, so adding thousands of them does not slow the lookup.
+  The JWT secret is compared in constant time.
 - There is no session or cookie support: the layer is designed for APIs and machine to machine
   traffic.
+- Credentials are only read from headers. There is no revocation list for JWT; see
+  [Limitations](./limitations.md).

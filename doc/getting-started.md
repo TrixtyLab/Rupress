@@ -1,8 +1,20 @@
 # Getting started
 
+## Requirements
+
+- **Node.js 26** or newer.
+- ES modules (`import`); the package does not expose a CommonJS entry point.
+- A native addon for **Windows x64** or **Linux x64**, or a Rust toolchain to build it.
+
 ## Installation
 
-The package is published in **GitHub Packages**, so the registry has to be configured once:
+The package is published on **npmjs**:
+
+```bash
+npm install @trixtylab/rupress
+```
+
+It is also available in **GitHub Packages**, which requires configuring the registry once:
 
 ```bash
 # .npmrc (in your project or globally)
@@ -17,12 +29,13 @@ pnpm add '@trixtylab/rupress'
 > GitHub Packages only accepts scoped packages and the scope must match the owner of the
 > repository, which is why the package is published as `'@trixtylab/rupress'`.
 
-The published package ships the native addon already compiled for the usual platforms, so
-**Rust is not needed to use it**. If you want to compile it from source you need the stable
+The published package ships the native addon already compiled for **Windows x64** and
+**Linux x64**, so **Rust is not needed to use it**. To build it from source you need the stable
 Rust toolchain and the target of your platform:
 
 ```bash
-rustup target add x86_64-pc-windows-msvc   # or the one you need
+rustup target add x86_64-pc-windows-msvc   # Windows
+rustup target add x86_64-unknown-linux-gnu # Linux
 ```
 
 ## Your first server
@@ -134,7 +147,10 @@ Every handler receives a single object:
 }
 ```
 
-- `params`, `query` and the body values are **decoded** (`%20` becomes a space).
+- `params` and `query` are **percent-decoded** (`%20` becomes a space); `ctx.path` keeps the raw
+  path.
+- The body is parsed as JSON only when `content-type` includes `application/json`; otherwise it
+  is delivered as a string. The body values are not percent-decoded.
 - The values of `query` and `params` arrive as **strings**; when you declare a type in the
   validation schema they are converted to that type.
 
@@ -146,7 +162,7 @@ import { HttpError, notFound } from '@trixtylab/rupress';
 'GET /users/:id': ({ params }) => {
   const user = findUser(params.id);
   if (!user) {
-    throw notFound(`The user ${params.id} does not exist`);
+    throw notFound(`The user ${params.id} does not exist`, { id: params.id });
   }
   return user;
 }
@@ -213,3 +229,4 @@ console.log(`Listening on port ${port}`);
 - [Declarative validation](./validation.md) — delegate the validations to the server.
 - [Authentication](./authentication.md) — API keys, JWT and permissions.
 - [React, Vite and SPAs](./frontend.md) — serve a complete frontend.
+- [Limitations](./limitations.md) — what the server does not cover.

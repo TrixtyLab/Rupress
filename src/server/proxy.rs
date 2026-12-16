@@ -1,15 +1,35 @@
 use std::io;
 use std::net::IpAddr;
+use std::time::Duration;
 
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper::header::{HeaderMap, HeaderValue, CONNECTION, HOST, TRANSFER_ENCODING, UPGRADE};
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 
 use crate::tls::{TlsConfig, TlsStream};
+
+/**
+ * Time allowed to open the TCP connection and perform the TLS handshake.
+ */
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/**
+ * Time allowed to send a request and read the complete response from the upstream.
+ */
+pub const IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/**
+ * Maximum size of a buffered upstream response.
+ *
+ * The proxy buffers the response in memory, so an unbounded upstream could
+ * exhaust the heap of the process.
+ */
+pub const MAX_RESPONSE_SIZE: usize = 32 * 1024 * 1024;
 
 /**
  * Upstream server of a proxy route.
@@ -45,6 +65,50 @@ impl Upstream {
 pub struct ProxyRoute {
     pub prefix: String,
     pub upstream: Upstream,
+    /// Replaces the matched prefix before forwarding the request.
+    pub rewrite: Option<String>,
+}
+
+/**
+ * Rewrites the path of a request according to the route.
+ *
+ * The rewrite replaces the matched prefix and keeps the rest of the path and the
+ * query string untouched. A route without a rewrite forwards the original URI.
+ */
+pub fn apply_rewrite(route: &ProxyRoute, uri: &Uri) -> Uri {
+    let Some(rewrite) = &route.rewrite else {
+        return uri.clone();
+    };
+
+    if route.prefix == "*" {
+        return uri.clone();
+    }
+
+    let path = uri.path();
+    let remainder = if path == route.prefix {
+        ""
+    } else {
+        &path[route.prefix.len()..]
+    };
+
+    let mut rewritten = format!("{}{}", rewrite, remainder);
+
+    if rewritten.is_empty() {
+        rewritten.push('/');
+    }
+
+    if !rewritten.starts_with('/') {
+        rewritten.insert(0, '/');
+    }
+
+    let path_and_query = match uri.query() {
+        Some(query) => format!("{}?{}", rewritten, query),
+        None => rewritten,
+    };
+
+    path_and_query
+        .parse::<Uri>()
+        .unwrap_or_else(|_| uri.clone())
 }
 
 /**
@@ -200,19 +264,40 @@ async fn connect_upstream(
     upstream: &Upstream,
     tls_config: &TlsConfig,
 ) -> Result<UpstreamIo, String> {
-    let socket = TcpStream::connect(upstream.authority())
+    let connect = async {
+        let socket = TcpStream::connect(upstream.authority()).await.map_err(|err| {
+            format!(
+                "Cannot connect to the upstream {}: {}",
+                upstream.authority(),
+                err
+            )
+        })?;
+
+        if upstream.tls {
+            let tls = TlsStream::connect(socket, upstream.server_name(), tls_config)
+                .await
+                .map_err(|err| {
+                    format!(
+                        "The TLS handshake with {} failed: {}",
+                        upstream.authority(),
+                        err
+                    )
+                })?;
+
+            Ok(Box::new(tls) as UpstreamIo)
+        } else {
+            Ok(Box::new(socket) as UpstreamIo)
+        }
+    };
+
+    timeout(CONNECT_TIMEOUT, connect)
         .await
-        .map_err(|err| format!("Cannot connect to the upstream {}: {}", upstream.authority(), err))?;
-
-    if upstream.tls {
-        let tls = TlsStream::connect(socket, upstream.server_name(), tls_config)
-            .await
-            .map_err(|err| format!("The TLS handshake with {} failed: {}", upstream.authority(), err))?;
-
-        Ok(Box::new(tls))
-    } else {
-        Ok(Box::new(socket))
-    }
+        .map_err(|_| {
+            format!(
+                "The connection with the upstream {} timed out.",
+                upstream.authority()
+            )
+        })?
 }
 
 /**
@@ -256,16 +341,38 @@ pub async fn forward(
         .body(Full::new(body))
         .map_err(|err| format!("Cannot build the upstream request: {}", err))?;
 
-    let response = sender
-        .send_request(request)
+    let response = timeout(IO_TIMEOUT, sender.send_request(request))
         .await
+        .map_err(|_| "The upstream did not answer before the timeout.".to_string())?
         .map_err(|err| format!("The upstream request failed: {}", err))?;
 
     let (parts, body) = response.into_parts();
-    let bytes = body
-        .collect()
+
+    // A declared length larger than the cap is rejected before any byte is read.
+    if let Some(length) = parts
+        .headers
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        if length > MAX_RESPONSE_SIZE {
+            return Err(format!(
+                "The upstream response exceeds the maximum size allowed ({} bytes).",
+                MAX_RESPONSE_SIZE
+            ));
+        }
+    }
+
+    let limited = Limited::new(body, MAX_RESPONSE_SIZE);
+    let bytes = timeout(IO_TIMEOUT, limited.collect())
         .await
-        .map_err(|err| format!("Cannot read the upstream response: {}", err))?
+        .map_err(|_| "The upstream response timed out.".to_string())?
+        .map_err(|err| {
+            format!(
+                "Cannot read the upstream response (it may exceed the {} byte limit): {}",
+                MAX_RESPONSE_SIZE, err
+            )
+        })?
         .to_bytes();
 
     let mut response = Response::from_parts(parts, Full::new(bytes));
@@ -297,6 +404,7 @@ pub async fn handshake(
     uri: &Uri,
     headers: &HeaderMap,
     tls_config: &TlsConfig,
+    client_ip: Option<IpAddr>,
 ) -> Result<(UpstreamIo, Vec<u8>, usize), String> {
     let mut stream = connect_upstream(upstream, tls_config).await?;
 
@@ -314,6 +422,10 @@ pub async fn handshake(
             || name == TRANSFER_ENCODING
             || name == UPGRADE
             || name == hyper::header::CONTENT_LENGTH
+            // The address of the client is set by the proxy, never by the client.
+            || name.as_str().eq_ignore_ascii_case("x-forwarded-for")
+            || name.as_str().eq_ignore_ascii_case("x-forwarded-host")
+            || name.as_str().eq_ignore_ascii_case("x-forwarded-proto")
         {
             continue;
         }
@@ -324,42 +436,60 @@ pub async fn handshake(
         ));
     }
 
+    if let Some(ip) = client_ip {
+        request.push_str(&format!("X-Forwarded-For: {}\r\n", ip));
+    }
+
     request.push_str("Connection: Upgrade\r\n");
     request.push_str("Upgrade: websocket\r\n");
     request.push_str("\r\n");
 
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|err| format!("Cannot send the upgrade request: {}", err))?;
-    stream
-        .flush()
-        .await
-        .map_err(|err| format!("Cannot flush the upgrade request: {}", err))?;
+    timeout(IO_TIMEOUT, async {
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|err| format!("Cannot send the upgrade request: {}", err))?;
+        stream
+            .flush()
+            .await
+            .map_err(|err| format!("Cannot flush the upgrade request: {}", err))
+    })
+    .await
+    .map_err(|_| "The upgrade request timed out.".to_string())??;
 
     let mut buffer = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
 
-    loop {
-        let read = stream
-            .read(&mut chunk)
-            .await
-            .map_err(|err| format!("Cannot read the upgrade response: {}", err))?;
+    let read_head = async {
+        loop {
+            let read = stream
+                .read(&mut chunk)
+                .await
+                .map_err(|err| format!("Cannot read the upgrade response: {}", err))?;
 
-        if read == 0 {
-            return Err("The upstream closed the connection during the handshake.".to_string());
+            if read == 0 {
+                return Err(
+                    "The upstream closed the connection during the handshake.".to_string(),
+                );
+            }
+
+            buffer.extend_from_slice(&chunk[..read]);
+
+            if let Some(position) = find_head_end(&buffer) {
+                return Ok(position);
+            }
+
+            if buffer.len() > 64 * 1024 {
+                return Err("The upgrade response is too large.".to_string());
+            }
         }
+    };
 
-        buffer.extend_from_slice(&chunk[..read]);
+    let head_end = timeout(IO_TIMEOUT, read_head)
+        .await
+        .map_err(|_| "The upgrade response timed out.".to_string())??;
 
-        if let Some(position) = find_head_end(&buffer) {
-            return Ok((stream, buffer, position));
-        }
-
-        if buffer.len() > 64 * 1024 {
-            return Err("The upgrade response is too large.".to_string());
-        }
-    }
+    Ok((stream, buffer, head_end))
 }
 
 /**
@@ -372,18 +502,26 @@ pub async fn read_body(
     stream: &mut UpstreamIo,
     leftover: &[u8],
     headers: &HeaderMap,
-) -> Vec<u8> {
+    max_size: usize,
+) -> Result<Vec<u8>, String> {
     let expected = headers
         .get(hyper::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(0);
 
+    if expected > max_size {
+        return Err(format!(
+            "The upstream response exceeds the maximum size allowed ({} bytes).",
+            max_size
+        ));
+    }
+
     let mut body = leftover.to_vec();
 
     if body.len() >= expected {
         body.truncate(expected);
-        return body;
+        return Ok(body);
     }
 
     let mut buffer = vec![0u8; expected - body.len()];
@@ -393,7 +531,7 @@ pub async fn read_body(
     }
 
     body.truncate(expected);
-    body
+    Ok(body)
 }
 
 /**

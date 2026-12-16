@@ -62,13 +62,28 @@ await suite.test('A POST reaches the handler', async () => {
 suite.section('CORS');
 
 await suite.test('The preflight answers 204 with the allowed methods', async () => {
-  const response = await request(`${server.url}/`, { method: 'OPTIONS' });
+  const response = await request(`${server.url}/`, {
+    method: 'OPTIONS',
+    headers: {
+      origin: 'https://example.com',
+      'access-control-request-method': 'POST'
+    }
+  });
   suite.equal(response.status, 204, 'Unexpected status');
-  suite.equal(response.headers.get('access-control-allow-origin'), '*', 'The origin is missing');
+  suite.equal(
+    response.headers.get('access-control-allow-origin'),
+    '*',
+    'The origin is missing'
+  );
   suite.assert(
     response.headers.get('access-control-allow-methods')?.includes('POST'),
     'The allowed methods are missing'
   );
+});
+
+await suite.test('A bare OPTIONS request reaches the routes', async () => {
+  const response = await request(`${server.url}/`, { method: 'OPTIONS' });
+  suite.equal(response.status, 405, 'Unexpected status');
 });
 
 await suite.test('The normal responses carry the CORS header', async () => {

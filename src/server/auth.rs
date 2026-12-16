@@ -34,7 +34,9 @@ pub struct ApiKey {
 #[derive(Clone, Debug, Default)]
 pub struct AuthConfig {
     pub enabled: bool,
-    pub api_keys: HashMap<String, ApiKey>,
+    /// The keys are indexed by the SHA-256 digest of their value, so the raw
+    /// credentials are never kept in memory and the lookup is O(1).
+    pub api_keys: HashMap<Vec<u8>, ApiKey>,
     pub jwt_secret: Option<String>,
     pub jwt_issuer: Option<String>,
     pub jwt_audience: Option<String>,
@@ -175,23 +177,15 @@ impl AuthConfig {
     }
 
     /**
-     * Verifies an API key in constant time.
+     * Verifies an API key against the digest of every configured key.
      *
-     * Every configured key is compared, so the time taken does not depend on the
-     * position of the valid one.
+     * The comparison is a hash lookup, so the time taken does not depend on the
+     * position of the valid key and the raw credentials are never stored.
      */
     fn verify_api_key(&self, provided: &str) -> Result<AuthUser, AuthError> {
-        let mut found: Option<&ApiKey> = None;
+        let digest = Sha256::digest(provided.as_bytes());
 
-        for (candidate, user) in &self.api_keys {
-            let equal: bool = candidate.as_bytes().ct_eq(provided.as_bytes()).into();
-
-            if equal {
-                found = Some(user);
-            }
-        }
-
-        match found {
+        match self.api_keys.get(digest.as_slice()) {
             Some(user) => Ok(AuthUser {
                 name: user.name.clone(),
                 permissions: user.permissions.clone(),
@@ -199,6 +193,23 @@ impl AuthConfig {
             }),
             None => Err(AuthError::Invalid),
         }
+    }
+
+    /**
+     * Whether the request carries any credential, even an invalid one.
+     *
+     * It is used to distinguish an anonymous request from a forged credential:
+     * a public route accepts the former and rejects the latter.
+     */
+    pub fn has_credentials(&self, headers: &HeaderMap) -> bool {
+        let api_key = header(headers, "x-api-key")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+        let authorization = header(headers, "authorization")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+
+        api_key || authorization
     }
 
     /**
@@ -303,6 +314,9 @@ pub struct RouteAuth {
     pub permissions: Vec<String>,
     /// The user must have **at least one** of these permissions.
     pub any_of: Vec<String>,
+    /// The route can be reached without credentials when the global
+    /// authentication layer is enabled. Invalid credentials are still rejected.
+    pub public: bool,
 }
 
 impl RouteAuth {

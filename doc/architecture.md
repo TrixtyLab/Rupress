@@ -55,14 +55,16 @@ JavaScript takes care of the logic of the application.
 | Step | What happens |
 | --- | --- |
 | **Connection** | Tokio accepts the socket and a wrapper (`InterimIo`) is created, able to write the 1xx responses before the final one. |
-| **Rate limit** | The quota of the client is checked (by IP or by credential). When it is exceeded, the answer is `429` with `Retry-After`. |
-| **Authentication** | The credential is verified in constant time. When it fails, the answer is `401`. |
-| **CORS** | When it is enabled and the method is `OPTIONS`, the preflight is answered. |
+| **Rate limit** | The quota of the client is checked (by IP or by credential). When it is exceeded, the answer is `429` with `Retry-After`. It runs before the authentication. |
+| **CORS** | When it is enabled and the request is a preflight (`OPTIONS` + `Origin` + `Access-Control-Request-Method`), the preflight is answered (`204`) before the authentication. A bare `OPTIONS` still reaches the routes. |
+| **Authentication** | The credential is verified in constant time. When it fails, the answer is `401`; a route marked `public` only accepts the absence of credentials. |
 | **Upgrade** | When the request asks for a protocol upgrade and a proxy route handles it, the handshake is completed with the upstream and the connection is tunnelled. |
 | **Body** | It is read with the size limit; when it is exceeded, the answer is `413`. |
 | **Routes** | The match is looked up. When there is one, the request is dispatched to the JavaScript handler through a *threadsafe function*. |
 | **Permissions** | The identity must have the permissions the route requires, otherwise the answer is `403`. |
-| **Static files** | When there was no match, a static file is looked up. |
+| **405** | When another method matches the path, the answer is `405` with `Allow`. It happens before the fallback and the static files. |
+| **`notFound`** | When no route matches and the schema has a `notFound` hook, it is dispatched before the static files, the proxy and the SPA. |
+| **Static files** | When there was no match (and no `notFound`), a static file is looked up. Dotfiles and traversal attempts answer `404` before this step (`.well-known` is the exception). |
 | **Proxy** | When there was no match and there is a proxy route, the request is delegated. |
 | **SPA** | When there was no match and there is an entry point, it is served. |
 | **404** | When nothing matches, the standard JSON envelope is answered. |
@@ -92,7 +94,8 @@ To support it, rupress solves it in two parts:
 The credentials are verified in Rust, so the request does not have to travel to JavaScript to
 be authorized:
 
-- The API key is looked up with a **constant time** comparison.
+- The API key is indexed by its SHA-256 digest and compared in **constant time**, so the raw
+  secret is never kept in memory and the lookup does not depend on the number of keys.
 - The JWT is verified (signature, `exp`, `nbf`, `iss`, `aud`) with HMAC-SHA256.
 - The identity is attached to the request (`ctx.user`).
 
@@ -108,24 +111,24 @@ The project has **two sources of truth** separated: the Rust code and the JavaSc
 
 ```
 src/js/*.js  ─┐
-              ├─► scripts/build.js ─► dist/*.js  +  dist/{win,lin,mac}.node  +  dist/index.d.ts
+              ├─► scripts/build.js ─► dist/*.js  +  dist/{win,lin}.node  +  dist/index.d.ts
 src/server/  ─┘         │
                         └─► cargo build (debug | release [--target <triple>])
 ```
 
 `scripts/build.js` compiles the Rust crate with cargo (optionally for another target triple),
-copies the library into a platform-specific binding (`win.node`, `lin.node`, `mac.node`,
-`mac-x64.node`, ...) resolving the name of the platform (`server.dll`, `libserver.so`,
-`libserver.dylib`), copies `src/js/*.js` and `src/js/*.d.ts` into `dist/`, cleans the leftovers
-of previous builds (`*.old` and the old monolithic `index.node`) and **verifies** that the
-output is complete: when something is missing the build fails.
+copies the library into a platform-specific binding (`win.node`, `lin.node`, ...) resolving the
+name of the platform (`server.dll`, `libserver.so`), copies `src/js/*.js` and `src/js/*.d.ts` into
+`dist/`, cleans the leftovers of previous builds (`*.old` and the old monolithic `index.node`)
+and **verifies** that the output is complete: when something is missing the build fails.
 
 The loader in `src/js/index.js` selects the binding that matches `process.platform` and
-`process.arch`, so one published tarball contains the binaries of every platform without ever
-trying to load a foreign one.
+`process.arch`, so one published tarball contains the binaries of every supported platform
+without ever trying to load a foreign one.
 
 The `prepack` hook runs `build:js --require-all`, so the published package **always** includes
-the native binaries of Windows, Linux and macOS, the JavaScript layer and the types.
+the native binaries of Windows and Linux, the JavaScript layer and the types. macOS builds are
+currently disabled.
 
 > **Why the code does not live in `dist/`**: `dist/` is the output folder. If the code were
 > there, any build that regenerated it would take the whole implementation with it. With the
@@ -142,8 +145,10 @@ The contract lives in `src/server/types.rs`:
 pub struct JsRequest {
     pub method: String,
     pub path: String,
+    pub pathname: String,
     pub params: HashMap<String, String>,
     pub query: HashMap<String, String>,
+    pub query_all: Option<HashMap<String, Vec<String>>>,
     pub headers: HashMap<String, String>,
     pub body: Option<String>,
     pub user: Option<JsUser>,

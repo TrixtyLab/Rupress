@@ -1,8 +1,12 @@
 export interface RequestContext<TBody = any> {
   method: string;
   path: string;
+  /** The percent-decoded path, without the query string. */
+  pathname: string;
   params: Record<string, string>;
   query: Record<string, string>;
+  /** Every value of every query key, so repeated keys are not lost. */
+  queryAll: Record<string, string[]>;
   headers: Record<string, string>;
   body: TBody;
   rawBody: string | null;
@@ -477,6 +481,11 @@ export interface TlsOptions {
   insecure?: boolean;
   /** Additional certificates to trust, in PEM format. */
   ca?: string;
+  /**
+   * Trust store used to verify the upstream certificates: the bundled Mozilla
+   * roots (default), the ones of the operating system, or both.
+   */
+  roots?: 'bundled' | 'system' | 'both';
 }
 
 export interface SecurityOptions {
@@ -485,6 +494,12 @@ export interface SecurityOptions {
   headers?: boolean;
   auth?: AuthOptions;
   tls?: TlsOptions;
+  /**
+   * Proxies allowed to describe the client with `X-Forwarded-For`.
+   * `true` trusts every proxy (it warns at startup); a list accepts addresses
+   * and CIDR ranges.
+   */
+  trustProxy?: boolean | string | string[];
 }
 
 /**
@@ -495,7 +510,23 @@ export interface RouteAuth {
   permissions?: string[];
   /** The identity must have **at least one** of these permissions. */
   anyOf?: string[];
+  /**
+   * The route can be reached without credentials when the global authentication
+   * layer is enabled. Invalid credentials are still rejected.
+   */
+  public?: boolean;
 }
+
+/**
+ * A hook that runs before the handler. Returning a value answers the request
+ * without running the handler.
+ */
+export type BeforeHook = (ctx: RequestContext) => any | Promise<any>;
+
+/**
+ * A hook that can replace the result of the handler.
+ */
+export type AfterHook = (result: any, ctx: RequestContext) => any | Promise<any>;
 
 /**
  * The options accepted by the route registration of the imperative API.
@@ -506,6 +537,8 @@ export interface RouteOptions {
   params?: FieldsSchema;
   validation?: ValidationOptions;
   auth?: RouteAuth;
+  before?: BeforeHook;
+  after?: AfterHook;
 }
 
 /**
@@ -519,11 +552,63 @@ export interface CacheOptions {
 }
 
 /**
+ * Limits of the static file handler.
+ */
+export interface StaticOptions {
+  /**
+   * Maximum size of a served file, in bytes. Default: 32 MiB.
+   */
+  maxBytes?: number;
+}
+
+/**
+ * A proxy route: a plain upstream URL or an object with a `target` (or its
+ * `upstream` alias) and an optional `rewrite`.
+ */
+export type ProxyRouteDefinition = {
+  /**
+   * Replaces the matched prefix before forwarding the request. An empty string
+   * strips the prefix; the query string is always preserved.
+   */
+  rewrite?: string;
+} & ({ target: string; upstream?: string } | { upstream: string; target?: string });
+
+/**
  * Routes delegated to another server (the Vite dev server, for instance).
  *
- * The `*` prefix acts as the fallback of the unmatched paths.
+ * The `*` prefix acts as the fallback of the unmatched paths. A rewrite cannot be
+ * used on `*`, because there is no prefix to replace.
  */
-export type ProxyRoutes = Record<string, string>;
+export type ProxyRoutes = Record<string, string | ProxyRouteDefinition>;
+
+/**
+ * Configuration of the CORS layer.
+ *
+ * An empty origin list means `*`. When credentials are enabled the origin of the
+ * request is echoed, because the wildcard cannot be combined with credentials.
+ */
+export interface CorsOptions {
+  /** Allowed origins. An empty list (or `*`) allows every origin. */
+  origins?: string | string[];
+  /** Allowed methods of the preflight. */
+  methods?: string | string[];
+  /** Allowed headers of the preflight. */
+  headers?: string | string[];
+  /** Allows cookies and credentials. Default: false. */
+  credentials?: boolean;
+  /** `Access-Control-Max-Age` of the preflight, in seconds. Default: 86400. */
+  maxAge?: number;
+}
+
+/**
+ * The outcome of a graceful shutdown.
+ */
+export interface CloseResult {
+  /** Whether every connection finished before the timeout. */
+  drained: boolean;
+  /** Connections still active when the timeout expired. */
+  active: number;
+}
 
 /**
  * Options accepted by a field of a declarative schema.
@@ -540,6 +625,8 @@ export interface FieldOptions {
   minLength?: number;
   maxLength?: number;
   pattern?: string;
+  /** Flags of the regular expression (`i`, `m`, `s`, `u`, ...). */
+  patternFlags?: string;
   enum?: any[];
   minItems?: number;
   maxItems?: number;
@@ -554,7 +641,13 @@ export type FieldsSchema = Record<string, FieldOptions | FieldsSchema>;
  * Options of the declarative validation of a route.
  */
 export interface ValidationOptions {
+  /** Status of the generated errors. Default: 422. */
   status?: number;
+  /**
+   * Reports every invalid field at once in `details.errors` instead of stopping
+   * at the first one. Default: false.
+   */
+  collectErrors?: boolean;
 }
 
 export function isFieldDescriptor(value: unknown): boolean;
@@ -571,7 +664,11 @@ export function validateRequest(
   schemas: { fields?: FieldsSchema; query?: FieldsSchema; params?: FieldsSchema },
   sources: { body?: any; query?: Record<string, any>; params?: Record<string, any> },
   options?: ValidationOptions
-): void;
+): {
+  body: any;
+  query: Record<string, any>;
+  params: Record<string, any>;
+};
 
 /**
  * Schemas a route can declare: `fields` for the body, `query` for the query string
@@ -587,14 +684,17 @@ export interface RouteValidation {
 export interface RouteDefinition extends RouteValidation {
   handler?: RouteHandler;
   auth?: RouteAuth;
+  before?: BeforeHook;
+  after?: AfterHook;
   [method: string]: any;
 }
 
 export interface ServerSchema {
   port?: number;
   host?: string;
-  cors?: boolean;
+  cors?: boolean | CorsOptions;
   static?: string | Record<string, string>;
+  staticOptions?: StaticOptions;
   /**
    * Serves the entry point when no route matches (single page applications).
    * `true` uses the `index.html` of the root static directory.
@@ -603,8 +703,8 @@ export interface ServerSchema {
   cache?: CacheOptions;
   proxy?: ProxyRoutes;
   security?: SecurityOptions;
-  before?: (ctx: RequestContext) => any | Promise<any>;
-  after?: (result: any, ctx: RequestContext) => any | Promise<any>;
+  before?: BeforeHook;
+  after?: AfterHook;
   notFound?: (ctx: RequestContext) => HandlerReturn | Promise<HandlerReturn>;
   rpc?: Record<string, ActionHandler>;
   actions?: Record<string, ActionHandler>;
@@ -616,6 +716,8 @@ export interface ServerInstance {
   host: string;
   url: string;
   native: any;
+  /** Stops the server and resolves with `{ drained, active }`. */
+  close(timeoutMs?: number): Promise<CloseResult>;
 }
 
 export function serve(
@@ -634,9 +736,20 @@ export class App {
   options(path: string, handler: RouteHandler, options?: RouteOptions): this;
   all(path: string, handler: RouteHandler, options?: RouteOptions): this;
   static(prefix: string, dir: string): this;
+  /** Serves the entry point of a single page application. */
+  spa(value?: boolean | string): this;
+  cache(options: CacheOptions): this;
+  staticOptions(options: StaticOptions & { maxBytes: number }): this;
+  proxy(routes: ProxyRoutes): this;
+  notFound(handler: RouteHandler): this;
+  before(hook: BeforeHook): this;
+  after(hook: AfterHook): this;
   cors(enabled?: boolean): this;
+  cors(options: CorsOptions): this;
   security(options: SecurityOptions): this;
   listen(port: number, host?: string): Promise<number>;
+  /** Stops the server and resolves with `{ drained, active }`. */
+  close(timeoutMs?: number): Promise<CloseResult>;
 }
 
 export default serve;

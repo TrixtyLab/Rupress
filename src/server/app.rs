@@ -1,19 +1,23 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
+use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
 use crate::auth::{ApiKey, AuthConfig, RouteAuth};
-use crate::router::MethodRouter;
 use crate::proxy::{parse_upstream, ProxyRoute};
-use crate::security::SecurityConfig;
-use crate::server::{start_server, ServerOptions};
-use crate::types::{HandlerTsfn, JsProxyRoute, JsResponse, JsSecurityOptions};
+use crate::router::{CorsConfig, MethodRouter};
+use crate::security::{SecurityConfig, TrustProxy};
+use crate::server::{start_server, ServerHandle, ServerOptions};
+use crate::tls::TlsRootPolicy;
+use crate::types::{
+    HandlerTsfn, JsCloseResult, JsCorsOptions, JsProxyRoute, JsResponse, JsSecurityOptions,
+};
 
 /**
  * Maximum number of dispatches queued towards the JavaScript event loop per route.
@@ -39,7 +43,8 @@ fn build_auth_config(auth: crate::types::JsAuthConfig) -> AuthConfig {
         .into_iter()
         .map(|(key, value)| {
             (
-                key,
+                // Only the digest of the credential is kept in memory.
+                Sha256::digest(key.as_bytes()).to_vec(),
                 ApiKey {
                     name: value.name,
                     permissions: value.permissions.unwrap_or_default(),
@@ -71,6 +76,8 @@ pub struct App {
     spa_fallback: Option<String>,
     cache_max_age: u32,
     cache_immutable_max_age: u32,
+    static_max_bytes: u64,
+    server: tokio::sync::Mutex<Option<ServerHandle>>,
 }
 
 #[napi]
@@ -86,6 +93,8 @@ impl App {
             spa_fallback: None,
             cache_max_age: 3600,
             cache_immutable_max_age: 31_536_000,
+            static_max_bytes: 32 * 1024 * 1024,
+            server: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -123,6 +132,15 @@ impl App {
         if let Some(tls) = options.tls {
             sec.tls.insecure = tls.insecure.unwrap_or(false);
             sec.tls.ca = tls.ca;
+
+            if let Some(roots) = tls.roots {
+                sec.tls.roots = TlsRootPolicy::parse(&roots).map_err(Error::from_reason)?;
+            }
+
+            sec.tls.reset_cache();
+        }
+        if let Some(trust_proxy) = options.trust_proxy {
+            sec.trust_proxy = TrustProxy::from_list(&trust_proxy).map_err(Error::from_reason)?;
         }
 
         Ok(())
@@ -139,9 +157,29 @@ impl App {
         for route in routes {
             let upstream = parse_upstream(&route.upstream)
                 .map_err(|err| Error::from_reason(format!("Invalid proxy route: {}", err)))?;
+
+            if let Some(rewrite) = &route.rewrite {
+                if route.prefix == "*" {
+                    return Err(Error::from_reason(
+                        "The catch-all proxy route cannot use a rewrite: there is no prefix to replace.",
+                    ));
+                }
+
+                if (!rewrite.is_empty() && !rewrite.starts_with('/'))
+                    || rewrite.contains('?')
+                    || rewrite.contains('#')
+                {
+                    return Err(Error::from_reason(format!(
+                        "Invalid rewrite '{}' for the proxy route '{}': expected an empty path or one starting with '/'.",
+                        rewrite, route.prefix
+                    )));
+                }
+            }
+
             parsed.push(ProxyRoute {
                 prefix: route.prefix,
                 upstream,
+                rewrite: route.rewrite,
             });
         }
 
@@ -181,6 +219,7 @@ impl App {
         handler: JsFunction,
         permissions: Option<Vec<String>>,
         any_of: Option<Vec<String>>,
+        public: Option<bool>,
     ) -> Result<()> {
         // The queue is bounded: if the JavaScript event loop is blocked, the pending
         // dispatches are rejected instead of growing the heap without limits.
@@ -200,6 +239,7 @@ impl App {
                 RouteAuth {
                     permissions: permissions.unwrap_or_default(),
                     any_of: any_of.unwrap_or_default(),
+                    public: public.unwrap_or(false),
                 },
             )
             .map_err(|e| Error::from_reason(format!("Failed to register route '{} {}': {}", method, path, e)))?;
@@ -208,33 +248,33 @@ impl App {
     }
 
     #[napi]
-    pub fn get(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>) -> Result<()> {
-        self.register_route("GET".to_string(), path, handler, permissions, any_of)
+    pub fn get(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>, public: Option<bool>) -> Result<()> {
+        self.register_route("GET".to_string(), path, handler, permissions, any_of, public)
     }
 
     #[napi]
-    pub fn post(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>) -> Result<()> {
-        self.register_route("POST".to_string(), path, handler, permissions, any_of)
+    pub fn post(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>, public: Option<bool>) -> Result<()> {
+        self.register_route("POST".to_string(), path, handler, permissions, any_of, public)
     }
 
     #[napi]
-    pub fn put(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>) -> Result<()> {
-        self.register_route("PUT".to_string(), path, handler, permissions, any_of)
+    pub fn put(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>, public: Option<bool>) -> Result<()> {
+        self.register_route("PUT".to_string(), path, handler, permissions, any_of, public)
     }
 
     #[napi]
-    pub fn delete(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>) -> Result<()> {
-        self.register_route("DELETE".to_string(), path, handler, permissions, any_of)
+    pub fn delete(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>, public: Option<bool>) -> Result<()> {
+        self.register_route("DELETE".to_string(), path, handler, permissions, any_of, public)
     }
 
     #[napi]
-    pub fn patch(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>) -> Result<()> {
-        self.register_route("PATCH".to_string(), path, handler, permissions, any_of)
+    pub fn patch(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>, public: Option<bool>) -> Result<()> {
+        self.register_route("PATCH".to_string(), path, handler, permissions, any_of, public)
     }
 
     #[napi]
-    pub fn all(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>) -> Result<()> {
-        self.register_route("ALL".to_string(), path, handler, permissions, any_of)
+    pub fn all(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>, public: Option<bool>) -> Result<()> {
+        self.register_route("ALL".to_string(), path, handler, permissions, any_of, public)
     }
 
     #[napi]
@@ -248,11 +288,60 @@ impl App {
     }
 
     #[napi]
-    pub fn set_cors(&mut self, enabled: bool) -> Result<()> {
+    pub fn set_cors(&mut self, enabled: bool, options: Option<JsCorsOptions>) -> Result<()> {
+        let mut config = CorsConfig {
+            enabled,
+            ..CorsConfig::default()
+        };
+
+        if let Some(options) = options {
+            if let Some(origins) = options.origins {
+                config.origins = origins
+                    .into_iter()
+                    .map(|origin| origin.trim().to_string())
+                    .filter(|origin| !origin.is_empty())
+                    .collect();
+            }
+
+            if let Some(methods) = options.methods {
+                config.methods = methods
+                    .into_iter()
+                    .map(|method| method.trim().to_ascii_uppercase())
+                    .filter(|method| !method.is_empty())
+                    .collect();
+            }
+
+            if let Some(headers) = options.headers {
+                config.headers = headers
+                    .into_iter()
+                    .map(|header| header.trim().to_ascii_lowercase())
+                    .filter(|header| !header.is_empty())
+                    .collect();
+            }
+
+            config.credentials = options.credentials.unwrap_or(false);
+            config.max_age = options.max_age;
+        }
+
         let mut router = self.router.write().map_err(|e| {
             Error::from_reason(format!("Failed to acquire router lock: {}", e))
         })?;
-        router.set_cors(enabled);
+        router.set_cors(config);
+        Ok(())
+    }
+
+    /**
+     * Sets the maximum size of a file served by the static handler.
+     */
+    #[napi]
+    pub fn set_static_limit(&mut self, max_bytes: u32) -> Result<()> {
+        if max_bytes == 0 {
+            return Err(Error::from_reason(
+                "The static size limit must be greater than zero.",
+            ));
+        }
+
+        self.static_max_bytes = u64::from(max_bytes);
         Ok(())
     }
 
@@ -303,7 +392,15 @@ impl App {
             Error::from_reason(format!("Failed to read security configuration: {}", e))
         })?.clone();
 
-        let bound_port = start_server(
+        let mut slot = self.server.lock().await;
+
+        if slot.is_some() {
+            return Err(Error::from_reason(
+                "The server is already listening. Call close() before listening again.",
+            ));
+        }
+
+        let (bound_port, handle) = start_server(
             addr,
             self.router.clone(),
             self.pending_requests.clone(),
@@ -314,11 +411,60 @@ impl App {
                 spa_fallback: self.spa_fallback.clone(),
                 cache_max_age: self.cache_max_age,
                 cache_immutable_max_age: self.cache_immutable_max_age,
+                static_max_bytes: self.static_max_bytes,
             },
         )
         .await
         .map_err(|e| Error::from_reason(format!("Failed to bind server on {}: {}", addr, e)))?;
 
+        *slot = Some(handle);
+
         Ok(bound_port)
+    }
+
+    /**
+     * Stops accepting connections and waits for the active ones to finish.
+     *
+     * `timeoutMs` defaults to 10000. It resolves with `{ drained, active }`,
+     * where `drained` is false when the timeout expired with connections open.
+     */
+    #[napi]
+    pub async fn close(&self, timeout_ms: Option<u32>) -> Result<JsCloseResult> {
+        let handle = {
+            let mut slot = self.server.lock().await;
+            slot.take()
+        };
+
+        let Some(handle) = handle else {
+            return Ok(JsCloseResult {
+                drained: true,
+                active: 0,
+            });
+        };
+
+        let _ = handle.shutdown.send(true);
+
+        let timeout = Duration::from_millis(u64::from(timeout_ms.unwrap_or(10_000)));
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        loop {
+            let active = handle.active.load(Ordering::SeqCst);
+
+            if active == 0 {
+                return Ok(JsCloseResult {
+                    drained: true,
+                    active: 0,
+                });
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(JsCloseResult {
+                    drained: false,
+                    active: active as u32,
+                });
+            }
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }

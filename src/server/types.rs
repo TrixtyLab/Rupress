@@ -12,8 +12,12 @@ use std::sync::Arc;
 pub struct JsRequest {
     pub method: String,
     pub path: String,
+    /// The percent-decoded path, without the query string.
+    pub pathname: String,
     pub params: HashMap<String, String>,
     pub query: HashMap<String, String>,
+    /// Every value of every query key, so repeated keys are not lost.
+    pub query_all: Option<HashMap<String, Vec<String>>>,
     pub headers: HashMap<String, String>,
     pub body: Option<String>,
     /// The identity of the client, when the authentication layer is enabled.
@@ -54,6 +58,22 @@ pub struct JsResponse {
 pub struct JsProxyRoute {
     pub prefix: String,
     pub upstream: String,
+    /// Replaces the matched prefix before forwarding the request.
+    pub rewrite: Option<String>,
+}
+
+/**
+ * Options of the CORS layer exposed to JavaScript.
+ */
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct JsCorsOptions {
+    /// Allowed origins. An empty list (or `*`) allows every origin.
+    pub origins: Option<Vec<String>>,
+    pub methods: Option<Vec<String>>,
+    pub headers: Option<Vec<String>>,
+    pub credentials: Option<bool>,
+    pub max_age: Option<u32>,
 }
 
 /**
@@ -76,6 +96,8 @@ pub struct JsTlsConfig {
     pub insecure: Option<bool>,
     /// Additional certificates to trust, in PEM format.
     pub ca: Option<String>,
+    /// `bundled` (default), `system` or `both`.
+    pub roots: Option<String>,
 }
 
 /**
@@ -94,6 +116,21 @@ pub struct JsSecurityOptions {
     pub enable_security_headers: Option<bool>,
     pub auth: Option<JsAuthConfig>,
     pub tls: Option<JsTlsConfig>,
+    /// `['*']` trusts every proxy; otherwise the addresses and CIDR ranges that
+    /// are allowed to describe the client with `X-Forwarded-For`.
+    pub trust_proxy: Option<Vec<String>>,
+}
+
+/**
+ * Outcome of a graceful shutdown.
+ */
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct JsCloseResult {
+    /// Whether every connection finished before the timeout.
+    pub drained: bool,
+    /// Connections still active when the timeout expired.
+    pub active: u32,
 }
 
 /**

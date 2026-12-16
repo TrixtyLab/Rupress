@@ -52,6 +52,7 @@ const FIELD_OPTIONS = new Set([
   'minLength',
   'maxLength',
   'pattern',
+  'patternFlags',
   'enum',
   'minItems',
   'maxItems'
@@ -72,6 +73,59 @@ const TYPE_CHECKS = {
   uuid: (value) => typeof value === 'string' && UUID_PATTERN.test(value),
   date: (value) => typeof value === 'string' && DATE_PATTERN.test(value)
 };
+
+/**
+ * Validates the options of a field definition when the schema is declared.
+ *
+ * @param {string} path Dotted path of the field.
+ * @param {object} spec Field definition.
+ */
+function validateFieldSpec(path, spec) {
+  const type = spec.type || spec.format;
+
+  if (type !== undefined && (typeof type !== 'string' || !Object.hasOwn(TYPE_CHECKS, type))) {
+    throw new TypeError(
+      `Unknown type "${type}" for the field "${path}". ` +
+        `Available types: ${Object.keys(TYPE_CHECKS).join(', ')}.`
+    );
+  }
+
+  if (spec.enum !== undefined && !Array.isArray(spec.enum)) {
+    throw new TypeError(`The "enum" option of the field "${path}" must be an array.`);
+  }
+
+  if (spec.pattern !== undefined) {
+    if (typeof spec.pattern !== 'string') {
+      throw new TypeError(`The "pattern" option of the field "${path}" must be a string.`);
+    }
+
+    if (spec.patternFlags !== undefined && typeof spec.patternFlags !== 'string') {
+      throw new TypeError(`The "patternFlags" option of the field "${path}" must be a string.`);
+    }
+
+    try {
+      new RegExp(spec.pattern, spec.patternFlags);
+    } catch {
+      throw new TypeError(
+        `The "pattern" option of the field "${path}" is not a valid regular expression ` +
+          `(with the flags "${spec.patternFlags ?? ''}").`
+      );
+    }
+  } else if (spec.patternFlags !== undefined) {
+    throw new TypeError(
+      `The "patternFlags" option of the field "${path}" requires a "pattern".`
+    );
+  }
+
+  if (
+    spec.status !== undefined &&
+    (!Number.isInteger(spec.status) || spec.status < 400 || spec.status > 599)
+  ) {
+    throw new TypeError(
+      `The "status" option of the field "${path}" must be an integer between 400 and 599.`
+    );
+  }
+}
 
 /**
  * Default message templates. The `{}` placeholder is replaced by the field path.
@@ -130,6 +184,7 @@ export function collectFields(schema, prefix = '') {
     const path = prefix ? `${prefix}.${name}` : name;
 
     if (isFieldDescriptor(spec)) {
+      validateFieldSpec(path, spec);
       fields.push({ path, spec });
       continue;
     }
@@ -248,7 +303,7 @@ function checkConstraints(spec, value, fieldPath, defaultStatus) {
       );
     }
     if (spec.pattern !== undefined) {
-      const pattern = new RegExp(spec.pattern);
+      const pattern = new RegExp(spec.pattern, spec.patternFlags);
       if (!pattern.test(value)) {
         throw validationError(spec, 'pattern', { field: fieldPath }, { expected: spec.pattern }, defaultStatus);
       }
@@ -338,82 +393,150 @@ function writeValue(target, path, value, flat) {
 }
 
 /**
+ * Deep copies a plain value, so the validated result never shares the objects of
+ * the request.
+ */
+function cloneValue(value) {
+  if (Array.isArray(value)) {
+    return value.map(cloneValue);
+  }
+
+  if (value !== null && typeof value === 'object') {
+    const copy = {};
+
+    for (const [key, item] of Object.entries(value)) {
+      copy[key] = cloneValue(item);
+    }
+
+    return copy;
+  }
+
+  return value;
+}
+
+/**
+ * Builds the combined error of `validation.collectErrors`.
+ *
+ * Every field error is kept in the details, preserving the envelope of the single
+ * error mode (`message`, `details.field`, ...) for the consumers that read it.
+ */
+function combinedValidationError(errors, defaultStatus) {
+  const first = errors[0];
+
+  return new HttpError(
+    Number.isInteger(first?.status) ? first.status : defaultStatus,
+    'The request does not match the expected schema.',
+    {
+      errors: errors.map((error) => ({
+        ...error.details,
+        message: error.message
+      }))
+    }
+  );
+}
+
+/**
+ * Validates a single field, writing the converted value into the target.
+ */
+function validateField(target, path, spec, flat, defaultStatus) {
+  const type = spec.type || spec.format;
+  let value = readValue(target, path, flat);
+
+  // The presence is checked before the conversion: an empty value is missing,
+  // it must not be turned into a zero by the coercion.
+  const missing = value === undefined || value === null || value === '';
+
+  if (missing) {
+    if (spec.default !== undefined) {
+      value = cloneValue(spec.default);
+      writeValue(target, path, value, flat);
+    } else if (spec.required) {
+      throw validationError(spec, 'required', { field: path }, {}, defaultStatus);
+    } else {
+      return;
+    }
+  } else {
+    value = coerce(value, type);
+  }
+
+  if (type) {
+    const check = Object.hasOwn(TYPE_CHECKS, type) ? TYPE_CHECKS[type] : undefined;
+
+    if (!check) {
+      throw new TypeError(
+        `Unknown type "${type}" for the field "${path}". Available types: ${Object.keys(TYPE_CHECKS).join(', ')}.`
+      );
+    }
+
+    if (!check(value)) {
+      throw validationError(spec, 'type', { field: path, type }, {
+        expected: type,
+        received: describeType(value)
+      }, defaultStatus);
+    }
+  }
+
+  if (spec.enum !== undefined) {
+    if (!Array.isArray(spec.enum)) {
+      throw new TypeError(`The "enum" option of the field "${path}" must be an array.`);
+    }
+    if (!spec.enum.includes(value)) {
+      throw validationError(spec, 'enum', { field: path, allowed: spec.enum.join(', ') }, {
+        expected: spec.enum,
+        received: value
+      }, defaultStatus);
+    }
+  }
+
+  checkConstraints(spec, value, path, defaultStatus);
+
+  // The coerced value is stored in the returned copy, so the handler receives
+  // typed values without the request itself being mutated.
+  writeValue(target, path, value, flat);
+}
+
+/**
  * Validates a source against its declarative schema.
+ *
+ * The source is never mutated: a validated copy is returned instead. When
+ * `errors` is an array, the field errors are collected there; otherwise the first
+ * one is thrown.
  *
  * @param {object} schema Declarative schema.
  * @param {object} source Values of the source (body, query or params).
  * @param {boolean} flat Whether the source is flat (query and params).
  * @param {number} [defaultStatus] Status used by the generated errors.
+ * @param {Error[]|null} [errors] Collector of the collected errors.
+ * @returns {unknown} The validated copy.
  */
-function validateSource(schema, source, flat, defaultStatus) {
+function validateSource(schema, source, flat, defaultStatus, errors = null) {
+  if (!schema || typeof schema !== 'object') {
+    return source;
+  }
+
   const fields = collectFields(schema);
 
   if (fields.length === 0) {
-    return;
+    return source;
   }
 
   const isPlainSource = source !== null && typeof source === 'object' && !Array.isArray(source);
-  const target = isPlainSource ? source : {};
+  const target = isPlainSource ? cloneValue(source) : {};
 
   for (const { path, spec } of fields) {
-    const type = spec.type || spec.format;
-    let value = readValue(target, path, flat);
-
-    // The presence is checked before the conversion: an empty value is missing,
-    // it must not be turned into a zero by the coercion.
-    const missing = value === undefined || value === null || value === '';
-
-    if (missing) {
-      if (spec.default !== undefined) {
-        if (isPlainSource) {
-          writeValue(target, path, spec.default, flat);
-        }
-        value = spec.default;
-      } else if (spec.required) {
-        throw validationError(spec, 'required', { field: path }, {}, defaultStatus);
-      } else {
+    try {
+      validateField(target, path, spec, flat, defaultStatus);
+    } catch (error) {
+      if (errors !== null && error instanceof HttpError) {
+        errors.push(error);
         continue;
       }
-    } else {
-      value = coerce(value, type);
-    }
 
-    if (type) {
-      const check = TYPE_CHECKS[type];
-
-      if (!check) {
-        throw new TypeError(
-          `Unknown type "${type}" for the field "${path}". Available types: ${Object.keys(TYPE_CHECKS).join(', ')}.`
-        );
-      }
-
-      if (!check(value)) {
-        throw validationError(spec, 'type', { field: path, type }, {
-          expected: type,
-          received: describeType(value)
-        }, defaultStatus);
-      }
-    }
-
-    if (spec.enum !== undefined) {
-      if (!Array.isArray(spec.enum)) {
-        throw new TypeError(`The "enum" option of the field "${path}" must be an array.`);
-      }
-      if (!spec.enum.includes(value)) {
-        throw validationError(spec, 'enum', { field: path, allowed: spec.enum.join(', ') }, {
-          expected: spec.enum,
-          received: value
-        }, defaultStatus);
-      }
-    }
-
-    checkConstraints(spec, value, path, defaultStatus);
-
-    // The coerced value is stored back so the handler receives typed values.
-    if (isPlainSource && value !== readValue(target, path, flat)) {
-      writeValue(target, path, value, flat);
+      throw error;
     }
   }
+
+  return target;
 }
 
 /**
@@ -421,16 +544,21 @@ function validateSource(schema, source, flat, defaultStatus) {
  *
  * @param {object} schema Declarative schema of the route.
  * @param {unknown} body Parsed request body.
- * @param {object} [options] Validation options (`status` sets the default status).
- * @returns {unknown} The body, with the default values applied.
+ * @param {object} [options] Validation options (`status` sets the default status,
+ * `collectErrors` reports every invalid field at once).
+ * @returns {unknown} A validated copy, with the defaults applied.
  * @throws {HttpError} When the payload does not match the schema.
  */
 export function validateBody(schema, body, options = {}) {
   const defaultStatus = Number.isInteger(options.status) ? options.status : 422;
+  const errors = options.collectErrors ? [] : null;
+  const validated = validateSource(schema, body, false, defaultStatus, errors);
 
-  validateSource(schema, body, false, defaultStatus);
+  if (errors !== null && errors.length > 0) {
+    throw combinedValidationError(errors, defaultStatus);
+  }
 
-  return body;
+  return validated;
 }
 
 /**
@@ -439,19 +567,32 @@ export function validateBody(schema, body, options = {}) {
  * The `fields` schema is validated against the body, the `query` schema against the
  * query string and the `params` schema against the path parameters.
  *
+ * The `sources` object is never mutated: the validated copies are returned.
+ *
  * @param {object} schemas Schemas of the route (`fields`, `query` and `params`).
  * @param {object} sources Values of the request (`body`, `query` and `params`).
- * @param {object} [options] Validation options (`status` sets the default status).
+ * @param {object} [options] Validation options (`status` sets the default status,
+ * `collectErrors` reports every invalid field at once).
+ * @returns {{ body: unknown, query: unknown, params: unknown }} The validated sources.
  * @throws {HttpError} When the request does not match the schemas.
  */
 export function validateRequest(schemas, sources, options = {}) {
-  const defaultStatus = Number.isInteger(options.status) ? options.status : 422;
-
   if (!schemas) {
-    return;
+    return sources;
   }
 
-  validateSource(schemas.fields, sources.body, false, defaultStatus);
-  validateSource(schemas.query, sources.query, true, defaultStatus);
-  validateSource(schemas.params, sources.params, true, defaultStatus);
+  const defaultStatus = Number.isInteger(options.status) ? options.status : 422;
+  const errors = options.collectErrors ? [] : null;
+
+  const validated = {
+    body: validateSource(schemas.fields, sources.body, false, defaultStatus, errors),
+    query: validateSource(schemas.query, sources.query, true, defaultStatus, errors),
+    params: validateSource(schemas.params, sources.params, true, defaultStatus, errors)
+  };
+
+  if (errors !== null && errors.length > 0) {
+    throw combinedValidationError(errors, defaultStatus);
+  }
+
+  return validated;
 }

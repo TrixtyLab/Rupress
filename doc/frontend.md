@@ -36,7 +36,8 @@ spa: "./dist/index.html";
 ```
 
 > The fallback only applies to `GET` and `HEAD`. A `POST` to an unknown path still answers
-> `404`.
+> `404`. Dotfiles and traversal attempts answer `404` too: they never receive the `index.html`.
+> A configured `notFound` hook runs before the fallback and replaces it.
 
 ### The cache policy
 
@@ -55,6 +56,17 @@ cache: {
   immutableMaxAge: 31536000  // the hashed assets
 }
 ```
+
+Every static response carries an `ETag` and a `Last-Modified` date, and the conditional requests
+(`If-None-Match`, `If-Modified-Since`) are answered with `304 Not Modified` without sending the
+file again. `Range` requests are answered with `206 Partial Content` (or `416` when the range
+cannot be satisfied), conditionally on `If-Range`.
+
+### Nested directories and `.well-known`
+
+A directory serves its own `index.html` (`/docs` answers `docs/index.html`). The `.well-known`
+directory is the only hidden directory that is public, so the standard discovery documents work
+without exposing `.env` or `.git`.
 
 ### Several directories
 
@@ -85,24 +97,38 @@ await serve(3000, {
 });
 ```
 
-The `*` prefix acts as the **fallback** for the paths that are not handled.
+The `*` prefix acts as the **fallback** for the paths that are not handled. A route can also be
+an object with a `rewrite`, which replaces the matched prefix while keeping the rest of the path
+and the query string:
+
+```js
+proxy: {
+  "/api": { target: "http://localhost:8080", rewrite: "/v2" }, // /api/users -> /v2/users
+  "/static": { target: "https://cdn.example.com", rewrite: "" }, // strips the prefix
+  "*": "http://localhost:5173", // a rewrite is not allowed here
+}
+```
 
 The proxy adds the `X-Forwarded-For` header with the address of the client, **replacing** the
 value the client could have sent: it must not be forgeable. The `Host` header is rewritten
 with the upstream, and the hop-by-hop headers (`Connection`, `Transfer-Encoding`,
-`Content-Length`…) are never forwarded.
+`Content-Length`…) are never forwarded. The upstream response is buffered with a 32 MiB cap, a
+5 s connect timeout and a 30 s read timeout.
 
 ### The resolution order
 
-| Order  | Source             | Answered by         |
-| ------ | ------------------ | ------------------- |
-| First  | Application routes | your handlers       |
-| Second | Static files       | the build folder    |
-| Third  | Proxy              | the Vite dev server |
-| Fourth | SPA fallback       | the index.html      |
-| Last   | Nothing            | 404                 |
+| Order  | Source                            | Answered by         |
+| ------ | --------------------------------- | ------------------- |
+| First  | Application routes                | your handlers       |
+| Second | `notFound` hook (when configured) | your handler        |
+| Third  | Static files                      | the build folder    |
+| Fourth | Proxy                             | the Vite dev server |
+| Fifth  | SPA fallback                      | the index.html      |
+| Last   | Nothing                           | 404                 |
 
-The API routes always win, so the proxy never interferes with the backend.
+The API routes always win, so the proxy never interferes with the backend. The `notFound` hook
+replaces the static files, the proxy and the SPA fallback when it is configured, and a `405` is
+answered before the fallback chain (so `notFound` does not run for a wrong method).
 
 ### The other way around (the usual option)
 
@@ -134,8 +160,10 @@ proxy: {
 }
 ```
 
-The certificate is verified against the **system trust store**, exactly like a browser would
-do. When the upstream uses a private certificate, trust it explicitly:
+The certificate is verified against the **Mozilla roots bundled by `webpki-roots`** by default.
+`security.tls.roots` selects the trust store: `'bundled'` (default), `'system'` (the operating
+system store, useful behind a corporate proxy) or `'both'`. When the upstream uses a private
+certificate, add it explicitly (`ca` is added on top of the selected roots):
 
 ```js
 await serve(3000, {
@@ -152,7 +180,7 @@ disabled (**development only**):
 ```js
 security: {
   tls: {
-    insecure: true;
+    insecure: true
   }
 }
 ```
@@ -244,7 +272,12 @@ export default defineConfig({
 - The static files are served through their **canonical** path and validated against the root
   directory: the traversal attempts (`../`, `%2e%2e`) and the symbolic links pointing outside
   are rejected with `404`.
-- The hidden files (`.env`, `.git`) are **not** served.
-- The files bigger than 32 MB are rejected with `413` (they are served from memory, to avoid
-  exhausting the heap).
-- The limit can be tuned with `security.maxBodySize`.
+- The hidden files (`.env`, `.git`…) are **not** served by the static files, the proxy or the
+  SPA, including their encoded forms (`/%2eenv`). Without a `notFound` hook they answer `404`;
+  the hook still runs for them. They never fall back to the SPA. `.well-known` is the only
+  exception.
+- The files bigger than the static limit are rejected with `413` (they are served from memory,
+  to avoid exhausting the heap). The default is 32 MB; `staticOptions.maxBytes` changes it
+  (`security.maxBodySize` only limits the request body).
+
+See [Limitations](./limitations.md) for the rest of the static and SPA constraints.

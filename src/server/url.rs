@@ -89,3 +89,29 @@ pub fn parse_query(raw: &str) -> std::collections::HashMap<String, String> {
 
     map
 }
+
+/**
+ * Parses a raw query string keeping every value of the repeated keys.
+ */
+pub fn parse_query_multi(
+    raw: &str,
+) -> std::collections::HashMap<String, Vec<String>> {
+    let mut map: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+
+        let mut parts = pair.splitn(2, '=');
+        let key = parts.next().unwrap_or("");
+        let value = parts.next().unwrap_or("");
+
+        map.entry(decode_query(key))
+            .or_default()
+            .push(decode_query(value));
+    }
+
+    map
+}

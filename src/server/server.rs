@@ -2,14 +2,19 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
-use hyper::header::{HeaderName, HeaderValue};
+use hyper::header::{
+    HeaderName, HeaderValue, ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_CREDENTIALS,
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+    ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD, CONTENT_RANGE, ETAG, IF_MODIFIED_SINCE,
+    IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED, ORIGIN, RANGE, VARY,
+};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -17,14 +22,15 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use napi::threadsafe_function::ThreadsafeFunctionCallMode;
 use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
+use crate::auth::{AuthError, AuthUser};
 use crate::mime::{cache_control, get_mime_type};
 use crate::proxy::{self, ProxyRoute};
-use crate::router::MethodRouter;
-use crate::security::{RateLimiter, SecurityConfig};
+use crate::router::{CorsConfig, MethodRouter};
+use crate::security::{resolve_client_ip, RateLimiter, SecurityConfig};
 use crate::types::{JsDispatchPayload, JsRequest, JsResponse, JsUser, RouteMatch};
-use crate::url::{decode_path, parse_query};
+use crate::url::{decode_path, parse_query, parse_query_multi};
 
 /**
  * Queue holding the raw bytes of the interim (1xx) responses pending to be flushed.
@@ -47,14 +53,6 @@ const MAX_HEADERS: usize = 100;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /**
- * Maximum size of a file served through the static file handler.
- *
- * Static files are buffered in memory, so oversized files are rejected to avoid
- * exhausting the heap with a single request.
- */
-const MAX_STATIC_FILE_SIZE: u64 = 32 * 1024 * 1024;
-
-/**
  * Attaches standard browser security headers to mitigate XSS, clickjacking, and MIME sniffing.
  */
 fn apply_security_headers(
@@ -69,6 +67,40 @@ fn apply_security_headers(
             .header("referrer-policy", "strict-origin-when-cross-origin");
     }
     builder
+}
+
+/**
+ * CORS configuration and request origin, resolved once per request.
+ */
+#[derive(Clone, Debug, Default)]
+struct CorsContext {
+    config: CorsConfig,
+    origin: Option<String>,
+}
+
+impl CorsContext {
+    fn is_enabled(&self) -> bool {
+        self.config.enabled
+    }
+
+    /**
+     * Adds the CORS headers of a regular response (not a preflight).
+     */
+    fn apply(&self, mut builder: hyper::http::response::Builder) -> hyper::http::response::Builder {
+        if let Some(origin) = self.config.allowed_origin(self.origin.as_deref()) {
+            builder = builder.header(ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+
+            if origin != "*" {
+                builder = builder.header(VARY, "Origin");
+            }
+
+            if self.config.credentials {
+                builder = builder.header(ACCESS_CONTROL_ALLOW_CREDENTIALS, "true");
+            }
+        }
+
+        builder
+    }
 }
 
 /**
@@ -168,16 +200,14 @@ fn json_error_response(
     status: StatusCode,
     message: &str,
     path: Option<&str>,
-    cors_enabled: bool,
+    cors: &CorsContext,
     security_headers: bool,
 ) -> Response<Full<Bytes>> {
     let mut builder = Response::builder()
         .status(status)
         .header("content-type", "application/json");
 
-    if cors_enabled {
-        builder = builder.header("access-control-allow-origin", "*");
-    }
+    builder = cors.apply(builder);
     builder = apply_security_headers(builder, security_headers);
 
     builder
@@ -363,6 +393,32 @@ impl hyper::rt::Write for InterimIo {
 }
 
 /**
+ * Whether a request path can be served by the static files, the proxy or the SPA
+ * fallback.
+ *
+ * The path is percent-decoded before its components are inspected, so an encoded
+ * dotfile (`/%2eenv`) cannot bypass the filter. Dotfiles and traversal components
+ * are rejected on every platform, including the Windows separator (`\`).
+ */
+fn is_public_asset_path(path: &str) -> bool {
+    let decoded = decode_path(path);
+
+    if decoded.contains('\0') {
+        return false;
+    }
+
+    for component in decoded.split(['/', '\\']) {
+        // Covers `.`, `..` and every dotfile (`.env`, `.git`, ...).
+        // `.well-known` is the only public exception (RFC 8615).
+        if component.starts_with('.') && component != ".well-known" {
+            return false;
+        }
+    }
+
+    true
+}
+
+/**
  * Resolves the file of the static routes that serves a path.
  *
  * The path is canonicalized and validated against the root directory, so traversal
@@ -395,9 +451,28 @@ fn resolve_static_file(path: &str, static_routes: &[(String, PathBuf)]) -> Optio
             dir.join(rel)
         };
 
-        if let (Ok(canon_file), Ok(canon_dir)) = (candidate.canonicalize(), dir.canonicalize()) {
-            if canon_file.starts_with(&canon_dir) && canon_file.is_file() {
-                return Some(canon_file);
+        let Ok(canon_dir) = dir.canonicalize() else {
+            continue;
+        };
+
+        let Ok(canon_file) = candidate.canonicalize() else {
+            continue;
+        };
+
+        if !canon_file.starts_with(&canon_dir) {
+            continue;
+        }
+
+        if canon_file.is_file() {
+            return Some(canon_file);
+        }
+
+        // A directory serves its own `index.html` (nested SPA routes).
+        if canon_file.is_dir() {
+            if let Ok(index) = canon_file.join("index.html").canonicalize() {
+                if index.starts_with(&canon_dir) && index.is_file() {
+                    return Some(index);
+                }
             }
         }
     }
@@ -406,44 +481,313 @@ fn resolve_static_file(path: &str, static_routes: &[(String, PathBuf)]) -> Optio
 }
 
 /**
- * Builds the response of a static file, with its MIME type and cache policy.
+ * Outcome of a static file lookup.
+ */
+enum StaticResponse {
+    /// The file was read and its response is ready (200, 206, 304 or 416).
+    Found(Response<Full<Bytes>>),
+    /// The file does not exist or cannot be read.
+    NotFound,
+    /// The file exceeds the maximum size served by the static handler.
+    TooLarge,
+}
+
+/**
+ * A byte range requested by the client.
+ */
+enum ByteRange {
+    /// The range was ignored, so the complete file is sent.
+    Full,
+    /// An inclusive range that can be served.
+    Partial(u64, u64),
+    /// The range cannot be satisfied.
+    Unsatisfiable,
+}
+
+/**
+ * Builds a validator that changes when the file changes, without reading it again.
+ */
+fn file_etag(metadata: &std::fs::Metadata) -> String {
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+
+    format!("\"{:x}-{:x}\"", metadata.len(), modified)
+}
+
+/**
+ * Whether an `If-None-Match` header matches the validator of the file.
+ */
+fn etag_matches(header: &str, etag: &str) -> bool {
+    header.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        candidate == "*"
+            || candidate == etag
+            || candidate
+                .strip_prefix("W/")
+                .map(|value| value == etag)
+                .unwrap_or(false)
+    })
+}
+
+/**
+ * Parses a single `bytes=` range against the size of the file.
+ *
+ * Multiple ranges are ignored (the complete file is sent), because the static
+ * handler does not build multipart/byteranges responses.
+ */
+fn parse_byte_range(header: &str, length: u64) -> ByteRange {
+    let Some(spec) = header.trim().strip_prefix("bytes=") else {
+        return ByteRange::Full;
+    };
+
+    if spec.contains(',') {
+        return ByteRange::Full;
+    }
+
+    let Some((start, end)) = spec.split_once('-') else {
+        return ByteRange::Full;
+    };
+
+    let start = start.trim();
+    let end = end.trim();
+
+    if start.is_empty() {
+        let Ok(suffix) = end.parse::<u64>() else {
+            return ByteRange::Full;
+        };
+
+        if suffix == 0 || length == 0 {
+            return ByteRange::Unsatisfiable;
+        }
+
+        let suffix = suffix.min(length);
+        return ByteRange::Partial(length - suffix, length - 1);
+    }
+
+    let Ok(start) = start.parse::<u64>() else {
+        return ByteRange::Full;
+    };
+
+    if start >= length {
+        return ByteRange::Unsatisfiable;
+    }
+
+    let end = if end.is_empty() {
+        length - 1
+    } else {
+        match end.parse::<u64>() {
+            Ok(end) => end.min(length - 1),
+            Err(_) => return ByteRange::Full,
+        }
+    };
+
+    if end < start {
+        return ByteRange::Unsatisfiable;
+    }
+
+    ByteRange::Partial(start, end)
+}
+
+/**
+ * Whether an `If-Range` header allows the range to be served.
+ */
+fn if_range_matches(header: &str, etag: &str, modified: Option<SystemTime>) -> bool {
+    let header = header.trim();
+
+    if header == etag {
+        return true;
+    }
+
+    match (httpdate::parse_http_date(header), modified) {
+        (Ok(date), Some(modified)) => {
+            let date = date.duration_since(UNIX_EPOCH).map(|value| value.as_secs());
+            let modified = modified.duration_since(UNIX_EPOCH).map(|value| value.as_secs());
+
+            match (date, modified) {
+                (Ok(date), Ok(modified)) => modified <= date,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/**
+ * Builds the response of a static file, with its MIME type, cache policy,
+ * validators and (optionally) a partial range.
  */
 async fn build_static_response(
     file_path: &Path,
-    cors_enabled: bool,
+    request_path: &str,
+    request_headers: &hyper::HeaderMap,
+    cors: &CorsContext,
     security_headers: bool,
     cache_max_age: u32,
     cache_immutable_max_age: u32,
-) -> Option<Response<Full<Bytes>>> {
-    let metadata = tokio::fs::metadata(file_path).await.ok()?;
+    max_bytes: u64,
+) -> StaticResponse {
+    let Ok(metadata) = tokio::fs::metadata(file_path).await else {
+        return StaticResponse::NotFound;
+    };
 
-    if metadata.len() > MAX_STATIC_FILE_SIZE {
-        return None;
+    if metadata.len() > max_bytes {
+        return StaticResponse::TooLarge;
     }
 
-    let data = tokio::fs::read(file_path).await.ok()?;
+    let Ok(data) = tokio::fs::read(file_path).await else {
+        return StaticResponse::NotFound;
+    };
+
+    let length = data.len() as u64;
     let mime_type = get_mime_type(file_path);
     let file_name = file_path
         .file_name()
         .map(|value| value.to_string_lossy().to_string())
         .unwrap_or_default();
+    let cache = cache_control(&file_name, cache_max_age, cache_immutable_max_age);
+    let etag = file_etag(&metadata);
+    let last_modified = metadata.modified().ok();
+    let last_modified_header = last_modified.map(httpdate::fmt_http_date);
+
+    // A conditional request is answered before the range: a 304 has no body.
+    let not_modified = if let Some(header) = request_headers
+        .get(IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+    {
+        etag_matches(header, &etag)
+    } else if let Some(header) = request_headers
+        .get(IF_MODIFIED_SINCE)
+        .and_then(|value| value.to_str().ok())
+    {
+        match (httpdate::parse_http_date(header), last_modified) {
+            (Ok(date), Some(modified)) => {
+                let date = date.duration_since(UNIX_EPOCH).map(|value| value.as_secs());
+                let modified = modified.duration_since(UNIX_EPOCH).map(|value| value.as_secs());
+
+                match (date, modified) {
+                    (Ok(date), Ok(modified)) => modified <= date,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
+
+    if not_modified {
+        let mut builder = Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(ETAG, etag);
+
+        if let Some(last_modified) = &last_modified_header {
+            builder = builder.header(LAST_MODIFIED, last_modified);
+        }
+
+        builder = builder.header("cache-control", cache);
+        builder = cors.apply(builder);
+        builder = apply_security_headers(builder, security_headers);
+
+        return match builder.body(Full::new(Bytes::new())) {
+            Ok(response) => StaticResponse::Found(response),
+            Err(_) => StaticResponse::NotFound,
+        };
+    }
+
+    let range = request_headers
+        .get(RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(|header| {
+            let allowed = request_headers
+                .get(IF_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .map(|if_range| if_range_matches(if_range, &etag, last_modified))
+                .unwrap_or(true);
+
+            if allowed {
+                parse_byte_range(header, length)
+            } else {
+                ByteRange::Full
+            }
+        })
+        .unwrap_or(ByteRange::Full);
+
+    if matches!(range, ByteRange::Unsatisfiable) {
+        let mut response = json_error_response(
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "The requested byte range cannot be satisfied.",
+            Some(request_path),
+            cors,
+            security_headers,
+        );
+        response.headers_mut().insert(
+            CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes */{}", length)).unwrap(),
+        );
+        response
+            .headers_mut()
+            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+
+        return StaticResponse::Found(response);
+    }
 
     let mut builder = Response::builder()
-        .status(StatusCode::OK)
         .header("content-type", mime_type)
-        .header(
-            "cache-control",
-            cache_control(&file_name, cache_max_age, cache_immutable_max_age),
-        );
+        .header("cache-control", cache)
+        .header(ETAG, etag)
+        .header(ACCEPT_RANGES, "bytes");
 
-    if cors_enabled {
-        builder = builder.header("access-control-allow-origin", "*");
+    if let Some(last_modified) = &last_modified_header {
+        builder = builder.header(LAST_MODIFIED, last_modified);
     }
+
+    let (status, body) = match range {
+        ByteRange::Partial(start, end) => {
+            builder = builder.header(
+                CONTENT_RANGE,
+                format!("bytes {}-{}/{}", start, end, length),
+            );
+
+            let start = start as usize;
+            let end = end as usize;
+
+            (
+                StatusCode::PARTIAL_CONTENT,
+                Bytes::copy_from_slice(&data[start..=end]),
+            )
+        }
+        _ => (StatusCode::OK, Bytes::from(data)),
+    };
+
+    builder = builder.status(status);
+    builder = cors.apply(builder);
     builder = apply_security_headers(builder, security_headers);
 
-    builder
-        .body(Full::new(Bytes::from(data)))
-        .ok()
+    match builder.body(Full::new(body)) {
+        Ok(response) => StaticResponse::Found(response),
+        Err(_) => StaticResponse::NotFound,
+    }
+}
+
+/**
+ * Builds the answer of a static file that exceeds the configured limit.
+ */
+fn static_file_too_large_response(
+    path: &str,
+    cors: &CorsContext,
+    security_headers: bool,
+) -> Response<Full<Bytes>> {
+    json_error_response(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "The requested file exceeds the maximum size allowed.",
+        Some(path),
+        cors,
+        security_headers,
+    )
 }
 
 /**
@@ -489,7 +833,7 @@ fn hex_encode(bytes: &[u8]) -> String {
  */
 struct ResponseContext {
     path: String,
-    cors_enabled: bool,
+    cors: CorsContext,
     security_headers: bool,
     tls: crate::tls::TlsConfig,
 }
@@ -522,7 +866,7 @@ async fn forward_to_upstream(
                 StatusCode::BAD_GATEWAY,
                 "The upstream server is not available.",
                 Some(&context.path),
-                context.cors_enabled,
+                &context.cors,
                 context.security_headers,
             ))
         }
@@ -538,6 +882,17 @@ pub struct ServerOptions {
     pub spa_fallback: Option<String>,
     pub cache_max_age: u32,
     pub cache_immutable_max_age: u32,
+    pub static_max_bytes: u64,
+}
+
+/**
+ * Control handle of a running server.
+ */
+pub struct ServerHandle {
+    /// Connections accepted and not finished yet.
+    pub active: Arc<AtomicUsize>,
+    /// Notifies the accept loop and every connection that they must stop.
+    pub shutdown: watch::Sender<bool>,
 }
 
 /**
@@ -552,28 +907,44 @@ pub async fn start_server(
     pending_requests: Arc<Mutex<HashMap<u32, oneshot::Sender<JsResponse>>>>,
     next_request_id: Arc<AtomicU32>,
     options: ServerOptions,
-) -> std::io::Result<u16> {
+) -> std::io::Result<(u16, ServerHandle)> {
     let security = options.security;
     let proxy_routes = options.proxy_routes;
     let spa_fallback = options.spa_fallback;
     let cache_max_age = options.cache_max_age;
     let cache_immutable_max_age = options.cache_immutable_max_age;
+    let static_max_bytes = options.static_max_bytes;
     let listener = TcpListener::bind(addr).await?;
     let bound_port = listener.local_addr()?.port();
     let rate_limiter = Arc::new(RateLimiter::new(
         security.rate_limit_max,
         security.rate_limit_window,
     ));
+    let active = Arc::new(AtomicUsize::new(0));
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let active_ref = active.clone();
 
     tokio::spawn(async move {
         loop {
-            let (stream, peer_addr) = match listener.accept().await {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+
+            let accepted = tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                accepted = listener.accept() => accepted,
+            };
+
+            let (stream, peer_addr) = match accepted {
                 Ok(conn) => conn,
                 Err(_) => {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                     continue;
                 }
             };
+
+            active_ref.fetch_add(1, Ordering::SeqCst);
 
             // Interim (1xx) responses are queued here and flushed by the IO wrapper
             // right before hyper encodes the final response.
@@ -587,7 +958,9 @@ pub async fn start_server(
             let limiter_ref = rate_limiter.clone();
             let proxy_ref = proxy_routes.clone();
             let spa_ref = spa_fallback.clone();
-            let client_ip: IpAddr = peer_addr.ip();
+            let peer_ip: IpAddr = peer_addr.ip();
+            let mut connection_shutdown = shutdown_rx.clone();
+            let connection_active = active_ref.clone();
 
             tokio::task::spawn(async move {
                 let service = service_fn(move |req: Request<hyper::body::Incoming>| {
@@ -604,10 +977,25 @@ pub async fn start_server(
                         let path = req.uri().path().to_string();
                         let method = req.method().to_string();
 
-                        let (cors_enabled, static_routes) = {
+                        let (cors, static_routes) = {
                             let r = router.read().unwrap_or_else(|e| e.into_inner());
-                            (r.is_cors_enabled(), r.get_static_routes())
+                            (
+                                CorsContext {
+                                    config: r.cors(),
+                                    origin: req
+                                        .headers()
+                                        .get(ORIGIN)
+                                        .and_then(|value| value.to_str().ok())
+                                        .map(|value| value.to_string()),
+                                },
+                                r.get_static_routes(),
+                            )
                         };
+
+                        // The peer is only trusted when it is a known proxy: the address
+                        // used by the rate limiter and the handlers is the one of the real
+                        // client.
+                        let client_ip = resolve_client_ip(peer_ip, req.headers(), &sec.trust_proxy);
 
                         // The client is identified by the first configured header that is
                         // present (an API key, for instance) or, when there is none, by its
@@ -625,9 +1013,7 @@ pub async fn start_server(
                                 .header("content-type", "application/json")
                                 .header("retry-after", retry_after.to_string());
 
-                            if cors_enabled {
-                                builder = builder.header("access-control-allow-origin", "*");
-                            }
+                            builder = cors.apply(builder);
                             builder = apply_security_headers(builder, sec.enable_security_headers);
 
                             return Ok::<_, hyper::Error>(builder
@@ -639,38 +1025,83 @@ pub async fn start_server(
                                 .unwrap());
                         }
 
-                        if cors_enabled && method == "OPTIONS" {
-                            let mut resp = Response::builder()
-                                .status(StatusCode::NO_CONTENT)
-                                .header("access-control-allow-origin", "*")
-                                .header(
-                                    "access-control-allow-methods",
-                                    "GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS",
-                                )
-                                .header("access-control-allow-headers", "*")
-                                .header("access-control-max-age", "86400");
-                            resp = apply_security_headers(resp, sec.enable_security_headers);
+                        // A preflight is only a real preflight when it asks about a
+                        // method: a bare OPTIONS request still reaches the routes.
+                        let is_preflight = cors.is_enabled()
+                            && method == "OPTIONS"
+                            && cors.origin.is_some()
+                            && req.headers().contains_key(ACCESS_CONTROL_REQUEST_METHOD);
+
+                        if is_preflight {
+                            let mut builder = Response::builder().status(StatusCode::NO_CONTENT);
+
+                            if let Some(origin) = cors.config.allowed_origin(cors.origin.as_deref()) {
+                                builder = builder
+                                    .header(ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone())
+                                    .header(
+                                        ACCESS_CONTROL_ALLOW_METHODS,
+                                        cors.config.methods_header(),
+                                    )
+                                    .header(
+                                        ACCESS_CONTROL_ALLOW_HEADERS,
+                                        cors.config.headers_header(),
+                                    )
+                                    .header(
+                                        ACCESS_CONTROL_MAX_AGE,
+                                        cors.config.max_age_header().to_string(),
+                                    );
+
+                                if origin != "*" {
+                                    builder = builder.header(VARY, "Origin");
+                                }
+
+                                if cors.config.credentials {
+                                    builder = builder.header(ACCESS_CONTROL_ALLOW_CREDENTIALS, "true");
+                                }
+                            }
+
+                            builder = apply_security_headers(builder, sec.enable_security_headers);
                             return Ok::<_, hyper::Error>(
-                                resp.body(Full::new(Bytes::new())).unwrap(),
+                                builder.body(Full::new(Bytes::new())).unwrap(),
                             );
                         }
+
+                        // The route is matched before the credentials are checked: a
+                        // public route accepts an anonymous request, while a protected
+                        // one keeps rejecting it.
+                        let route_match = {
+                            let r = router.read().unwrap_or_else(|e| e.into_inner());
+                            r.match_route(&method, &path)
+                        };
+
+                        let route_is_public = match &route_match {
+                            RouteMatch::Found(_, _, auth) => auth.public,
+                            _ => false,
+                        };
 
                         // The identity of the client is resolved before the request is
                         // consumed, so the handlers can use it and the permissions of the
                         // route can be checked.
                         let user = match sec.auth.authenticate(req.headers()) {
                             Ok(user) => user,
+                            // A public route accepts an anonymous request, but a forged or
+                            // expired credential is still rejected instead of ignored.
+                            Err(AuthError::Missing)
+                                if route_is_public && !sec.auth.has_credentials(req.headers()) =>
+                            {
+                                AuthUser::default()
+                            }
                             Err(error) => {
                                 let (status, message) = match error {
-                                    crate::auth::AuthError::Missing => (
+                                    AuthError::Missing => (
                                         StatusCode::UNAUTHORIZED,
                                         "Authentication is required.",
                                     ),
-                                    crate::auth::AuthError::Expired => (
+                                    AuthError::Expired => (
                                         StatusCode::UNAUTHORIZED,
                                         "The credential has expired.",
                                     ),
-                                    crate::auth::AuthError::Invalid => (
+                                    AuthError::Invalid => (
                                         StatusCode::UNAUTHORIZED,
                                         "The credential is not valid.",
                                     ),
@@ -680,7 +1111,7 @@ pub async fn start_server(
                                     status,
                                     message,
                                     Some(&path),
-                                    cors_enabled,
+                                    &cors,
                                     sec.enable_security_headers,
                                 ));
                             }
@@ -696,19 +1127,25 @@ pub async fn start_server(
                                     StatusCode::NOT_IMPLEMENTED,
                                     "This server does not handle WebSocket connections.",
                                     Some(&path),
-                                    cors_enabled,
+                                    &cors,
                                     sec.enable_security_headers,
                                 ));
                             };
 
                             let upstream = route.upstream.clone();
                             let method = request.method().clone();
-                            let uri = request.uri().clone();
+                            let uri = proxy::apply_rewrite(route, request.uri());
                             let headers = request.headers().clone();
 
-                            let handshake =
-                                proxy::handshake(&upstream, &method, &uri, &headers, &sec.tls)
-                                    .await;
+                            let handshake = proxy::handshake(
+                                &upstream,
+                                &method,
+                                &uri,
+                                &headers,
+                                &sec.tls,
+                                Some(client_ip),
+                            )
+                            .await;
 
                             let (stream, buffer, head_end) = match handshake {
                                 Ok(result) => result,
@@ -718,7 +1155,7 @@ pub async fn start_server(
                                         StatusCode::BAD_GATEWAY,
                                         "Cannot connect to the upstream server.",
                                         Some(&path),
-                                        cors_enabled,
+                                        &cors,
                                         sec.enable_security_headers,
                                     ));
                                 }
@@ -735,7 +1172,7 @@ pub async fn start_server(
                                         StatusCode::BAD_GATEWAY,
                                         "The upstream returned an invalid upgrade response.",
                                         Some(&path),
-                                        cors_enabled,
+                                        &cors,
                                         sec.enable_security_headers,
                                     ));
                                 }
@@ -769,8 +1206,26 @@ pub async fn start_server(
                             // The upstream refused the upgrade: its response is forwarded
                             // as it is, including the body.
                             let mut stream = stream;
-                            let body =
-                                proxy::read_body(&mut stream, &leftover, &upstream_headers).await;
+                            let body = match proxy::read_body(
+                                &mut stream,
+                                &leftover,
+                                &upstream_headers,
+                                proxy::MAX_RESPONSE_SIZE,
+                            )
+                            .await
+                            {
+                                Ok(body) => body,
+                                Err(err) => {
+                                    eprintln!("[server] The upgrade response failed: {}", err);
+                                    return Ok::<_, hyper::Error>(json_error_response(
+                                        StatusCode::BAD_GATEWAY,
+                                        "The upstream returned an invalid upgrade response.",
+                                        Some(&path),
+                                        &cors,
+                                        sec.enable_security_headers,
+                                    ));
+                                }
+                            };
 
                             return Ok::<_, hyper::Error>(
                                 builder.body(Full::new(Bytes::from(body))).unwrap(),
@@ -781,6 +1236,7 @@ pub async fn start_server(
                             .query()
                             .map(parse_query)
                             .unwrap_or_default();
+                        let query_all = req.uri().query().map(parse_query_multi);
 
                         let headers: HashMap<String, String> = req
                             .headers()
@@ -798,7 +1254,7 @@ pub async fn start_server(
                                     StatusCode::PAYLOAD_TOO_LARGE,
                                     "The request payload exceeds the maximum size allowed.",
                                     Some(&path),
-                                    cors_enabled,
+                                    &cors,
                                     sec.enable_security_headers,
                                 ));
                             }
@@ -807,33 +1263,53 @@ pub async fn start_server(
                         let raw_body = body_bytes.unwrap_or_default();
                         let body = String::from_utf8(raw_body.to_vec()).ok();
 
-                        let route_match = {
-                            let r = router.read().unwrap_or_else(|e| e.into_inner());
-                            r.match_route(&method, &path)
-                        };
-
                         match route_match {
                             RouteMatch::NotFound => {
+                                // Traversal attempts and dotfiles are rejected before the
+                                // static files, the proxy and the SPA fallback: an encoded
+                                // dotfile must not be served by any of them.
+                                if !is_public_asset_path(&path) {
+                                    return Ok::<_, hyper::Error>(json_error_response(
+                                        StatusCode::NOT_FOUND,
+                                        "The requested resource could not be found on this server.",
+                                        Some(&path),
+                                        &cors,
+                                        sec.enable_security_headers,
+                                    ));
+                                }
+
                                 // The static files are served before the proxy, so the built
                                 // assets take precedence over the development server.
-                                if (method == "GET" || method == "HEAD")
-                                    && !static_routes.is_empty()
-                                    && !path.contains('\0')
-                                    && !path.contains("/.")
+                                if (method == "GET" || method == "HEAD") && !static_routes.is_empty()
                                 {
                                     if let Some(file_path) =
                                         resolve_static_file(&path, &static_routes)
                                     {
-                                        if let Some(response) = build_static_response(
+                                        match build_static_response(
                                             &file_path,
-                                            cors_enabled,
+                                            &path,
+                                            &parts.headers,
+                                            &cors,
                                             sec.enable_security_headers,
                                             cache_max_age,
                                             cache_immutable_max_age,
+                                            static_max_bytes,
                                         )
                                         .await
                                         {
-                                            return Ok::<_, hyper::Error>(response);
+                                            StaticResponse::Found(response) => {
+                                                return Ok::<_, hyper::Error>(response);
+                                            }
+                                            StaticResponse::TooLarge => {
+                                                return Ok::<_, hyper::Error>(
+                                                    static_file_too_large_response(
+                                                        &path,
+                                                        &cors,
+                                                        sec.enable_security_headers,
+                                                    ),
+                                                );
+                                            }
+                                            StaticResponse::NotFound => {}
                                         }
                                     }
                                 }
@@ -843,6 +1319,8 @@ pub async fn start_server(
                                 if !proxy_routes.is_empty() {
                                     if let Some(route) = proxy::match_route(&proxy_routes, &path) {
                                         let upstream = route.upstream.clone();
+                                        let mut parts = parts;
+                                        parts.uri = proxy::apply_rewrite(route, &parts.uri);
 
                                         return forward_to_upstream(
                                             upstream,
@@ -850,7 +1328,7 @@ pub async fn start_server(
                                             raw_body,
                                             ResponseContext {
                                                 path: path.clone(),
-                                                cors_enabled,
+                                                cors: cors.clone(),
                                                 security_headers: sec.enable_security_headers,
                                                 tls: sec.tls.clone(),
                                             },
@@ -866,16 +1344,31 @@ pub async fn start_server(
                                     if method == "GET" || method == "HEAD" {
                                         let fallback_path = PathBuf::from(fallback);
 
-                                        if let Some(response) = build_static_response(
+                                        match build_static_response(
                                             &fallback_path,
-                                            cors_enabled,
+                                            &path,
+                                            &parts.headers,
+                                            &cors,
                                             sec.enable_security_headers,
                                             cache_max_age,
                                             cache_immutable_max_age,
+                                            static_max_bytes,
                                         )
                                         .await
                                         {
-                                            return Ok::<_, hyper::Error>(response);
+                                            StaticResponse::Found(response) => {
+                                                return Ok::<_, hyper::Error>(response);
+                                            }
+                                            StaticResponse::TooLarge => {
+                                                return Ok::<_, hyper::Error>(
+                                                    static_file_too_large_response(
+                                                        &path,
+                                                        &cors,
+                                                        sec.enable_security_headers,
+                                                    ),
+                                                );
+                                            }
+                                            StaticResponse::NotFound => {}
                                         }
                                     }
                                 }
@@ -884,7 +1377,7 @@ pub async fn start_server(
                                     StatusCode::NOT_FOUND,
                                     "The requested resource could not be found on this server.",
                                     Some(&path),
-                                    cors_enabled,
+                                    &cors,
                                     sec.enable_security_headers,
                                 ))
                             }
@@ -898,9 +1391,7 @@ pub async fn start_server(
                                     builder = builder.header("allow", allowed.join(", "));
                                 }
 
-                                if cors_enabled {
-                                    builder = builder.header("access-control-allow-origin", "*");
-                                }
+                                builder = cors.apply(builder);
                                 builder = apply_security_headers(builder, sec.enable_security_headers);
 
                                 Ok::<_, hyper::Error>(
@@ -920,7 +1411,7 @@ pub async fn start_server(
                                         StatusCode::FORBIDDEN,
                                         "The identity does not have the permissions required by this route.",
                                         Some(&path),
-                                        cors_enabled,
+                                        &cors,
                                         sec.enable_security_headers,
                                     ));
                                 }
@@ -936,8 +1427,10 @@ pub async fn start_server(
                                 let js_req = JsRequest {
                                     method: method.clone(),
                                     path: path.clone(),
+                                    pathname: decode_path(&path),
                                     params,
                                     query,
+                                    query_all,
                                     headers,
                                     body,
                                     // The identity is only attached when it comes from a
@@ -973,7 +1466,7 @@ pub async fn start_server(
                                         StatusCode::INTERNAL_SERVER_ERROR,
                                         "Failed to dispatch to JavaScript handler.",
                                         Some(&path),
-                                        cors_enabled,
+                                        &cors,
                                         sec.enable_security_headers,
                                     ));
                                 }
@@ -1005,9 +1498,7 @@ pub async fn start_server(
 
                                         let mut resp_builder = Response::builder().status(status_code);
 
-                                        if cors_enabled {
-                                            resp_builder = resp_builder.header("access-control-allow-origin", "*");
-                                        }
+                                        resp_builder = cors.apply(resp_builder);
 
                                         resp_builder = apply_security_headers(
                                             resp_builder,
@@ -1061,7 +1552,7 @@ pub async fn start_server(
                                             StatusCode::INTERNAL_SERVER_ERROR,
                                             "Handler aborted without sending response.",
                                             Some(&path),
-                                            cors_enabled,
+                                            &cors,
                                             sec.enable_security_headers,
                                         ))
                                     }
@@ -1073,7 +1564,7 @@ pub async fn start_server(
                                             StatusCode::GATEWAY_TIMEOUT,
                                             "Gateway Timeout: handler took longer than 30s.",
                                             Some(&path),
-                                            cors_enabled,
+                                            &cors,
                                             sec.enable_security_headers,
                                         ))
                                     }
@@ -1091,10 +1582,36 @@ pub async fn start_server(
                 builder.max_headers(MAX_HEADERS);
 
                 // The upgrades are enabled so the WebSocket tunnels can be completed.
-                let _ = builder.serve_connection(io, service).with_upgrades().await;
+                let connection = builder.serve_connection(io, service).with_upgrades();
+                tokio::pin!(connection);
+
+                let mut shutting_down = false;
+
+                loop {
+                    tokio::select! {
+                        result = &mut connection => {
+                            let _ = result;
+                            break;
+                        }
+                        _ = connection_shutdown.wait_for(|value| *value), if !shutting_down => {
+                            shutting_down = true;
+                            // The in-flight request is completed and the idle keep-alive
+                            // connection is closed, so `close()` does not wait for it.
+                            connection.as_mut().graceful_shutdown();
+                        }
+                    }
+                }
+
+                connection_active.fetch_sub(1, Ordering::SeqCst);
             });
         }
     });
 
-    Ok(bound_port)
+    Ok((
+        bound_port,
+        ServerHandle {
+            active,
+            shutdown: shutdown_tx,
+        },
+    ))
 }
