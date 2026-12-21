@@ -62,6 +62,36 @@ Every static response carries an `ETag` and a `Last-Modified` date, and the cond
 file again. `Range` requests are answered with `206 Partial Content` (or `416` when the range
 cannot be satisfied), conditionally on `If-Range`.
 
+### Precompressed files and compression
+
+Precompressed siblings are served **by default** (`staticOptions.precompressed: true`): when
+the build produces `app.js.br` or `app.js.gz` next to `app.js` and the client sends a matching
+`Accept-Encoding`, the server serves the sibling with `Content-Encoding: br`/`gzip`,
+`Vary: Accept-Encoding` and an encoding-specific ETag. Brotli wins when the accepted qualities
+tie. Validators, `Range`/`If-Range` and the size limit apply to the chosen representation, so a
+precompressed file has its own size cap and byte ranges.
+
+Dynamic compression is **opt-in** and disabled by default. Enable it with `staticOptions.compression`:
+
+```js
+await serve(3000, {
+  static: "./dist",
+  spa: true,
+  staticOptions: {
+    precompressed: true, // default
+    compression: { threshold: 1024, gzip: true, brotli: true },
+  },
+});
+```
+
+- `compression: false` (default) or omitted disables dynamic compression; any object enables it.
+- `threshold` is the minimum file size in bytes (default `1024`); `gzip` and `brotli` default to
+  `true` and can disable one of the encodings.
+- The client's `Accept-Encoding` decides the encoding; the response carries `Content-Encoding`,
+  `Vary: Accept-Encoding` and an encoding-specific ETag so caches never mix representations.
+- A precompressed sibling always wins over recompressing the identity file, and `Range`
+  requests are never compressed dynamically.
+
 ### Nested directories and `.well-known`
 
 A directory serves its own `index.html` (`/docs` answers `docs/index.html`). The `.well-known`
@@ -109,11 +139,14 @@ proxy: {
 }
 ```
 
-The proxy adds the `X-Forwarded-For` header with the address of the client, **replacing** the
-value the client could have sent: it must not be forgeable. The `Host` header is rewritten
-with the upstream, and the hop-by-hop headers (`Connection`, `Transfer-Encoding`,
-`Content-Length`…) are never forwarded. The upstream response is buffered with a 32 MiB cap, a
-5 s connect timeout and a 30 s read timeout.
+The proxy strips the forwarding headers sent by the client and rebuilds them: `X-Forwarded-For`
+with the resolved client address and, by default (`security.proxyHeaders: true`),
+`X-Forwarded-Host` and `X-Forwarded-Proto` plus the RFC 7239 `Forwarded` header from the original
+host and protocol. None of them is forgeable. Setting `security.proxyHeaders: false` keeps the
+rebuilt `X-Forwarded-For` and omits the other three. The `Host` header is rewritten with the
+upstream, and the hop-by-hop headers (`Connection`, `Transfer-Encoding`, `Content-Length`…) are
+never forwarded. The upstream response is buffered with a 32 MiB cap, a 5 s connect timeout and
+a 30 s read timeout.
 
 ### The resolution order
 
@@ -197,7 +230,9 @@ browser  ──WebSocket──▶  rupress  ──WebSocket──▶  Vite dev s
 ```
 
 The handshake is completed against the upstream and its answer is forwarded to the client, so
-the connection behaves exactly as if the upstream had answered.
+the connection behaves exactly as if the upstream had answered. The rebuilt forwarding headers
+(`X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto` and `Forwarded`) are sent with the
+upgrade request too.
 
 ```js
 await serve(3000, {
@@ -278,6 +313,9 @@ export default defineConfig({
   exception.
 - The files bigger than the static limit are rejected with `413` (they are served from memory,
   to avoid exhausting the heap). The default is 32 MB; `staticOptions.maxBytes` changes it
-  (`security.maxBodySize` only limits the request body).
+  (`security.maxBodySize` only limits the request body), and it applies to the selected
+  representation when a precompressed sibling or dynamic compression is used.
+- The browser security headers are attached to the static and SPA responses; `security.headers`
+  configures or disables them (see [Security](./security.md)).
 
 See [Limitations](./limitations.md) for the rest of the static and SPA constraints.

@@ -11,11 +11,17 @@ front of it or next to it.
 - **HTTP/1.1 only.** There is no HTTP/2, HTTP/3 or TLS listener. Client-facing TLS belongs in a
   reverse proxy (Caddy, nginx, a load balancer); the built-in TLS client is only used for HTTPS
   proxy upstreams.
-- **No signal handling.** `close()` (on the `serve()` instance and on `App`) stops the listener
-  and drains the active connections with a timeout, but the process signals are not wired: call
-  it from your own `SIGTERM`/`SIGINT` handler.
-- **No access logs, metrics or tracing.** Only application errors and 5xx responses are written
-  to `stderr`; there are no request IDs, timings or Prometheus endpoint.
+- **Process signals are opt-in.** `close()` (on the `serve()` instance and on `App`) stops the
+  listener and drains the active connections with a timeout. Signal handling is disabled by
+  default: set `handleSignals: true` on `serve()` (or `new App({ handleSignals: true })`, or call
+  `app.handleSignals()`) to wire `SIGINT` and `SIGTERM` to the same idempotent `close()`. The
+  listeners are removed when the server closes or a signal arrives; registering them does not
+  install a custom shutdown timeout or call `process.exit()`.
+- **Access logs and request IDs are opt-in, with no metrics or tracing.** With
+  `security.accessLog: true` each response (including `1xx` interim responses and errors) writes
+  one `METHOD PATH STATUS DURATIONms` line to `stderr`; `security.requestId: true` accepts or
+  generates `X-Request-Id` and includes it in the log. There are no structured logs, sampling,
+  Prometheus endpoints or OpenTelemetry integration.
 - **No streaming.** Request and response bodies are buffered in memory (see below), so
   Server-Sent Events and responses produced over time are not supported.
 
@@ -33,7 +39,12 @@ front of it or next to it.
   files above it answer `413`. The limit is independent of `security.maxBodySize`.
 - `Range` (`206 Partial Content`, `416` when unsatisfiable, conditional `If-Range`), `ETag`
   (`If-None-Match`), `Last-Modified` (`If-Modified-Since`) and `304 Not Modified` are supported.
-  There is no gzip/brotli compression.
+- **Compression is limited to static files.** Precompressed sibling files (`.br` and `.gz`) are
+  served by default when the client sends `Accept-Encoding`; dynamic compression is opt-in with
+  `staticOptions.compression` (gzip and Brotli, default threshold 1024 bytes). There is no zstd or
+  deflate, no dynamic compression of route/proxy responses and no streaming compression; compressed
+  output is buffered in memory. `Range` requests never use dynamic compression, and a sibling file
+  always wins over recompressing the identity file.
 - The root `/` and every subdirectory resolve to their own `index.html` (`/docs` →
   `docs/index.html`). There is no directory listing.
 - **Dotfiles are blocked** in the static files, the proxy and the SPA fallback, including `.env`
@@ -57,9 +68,12 @@ front of it or next to it.
 - The upstream connection has a 5 s connect timeout and a 30 s read timeout. There are no
   retries, circuit breakers or connection pooling.
 - The upstream connection is HTTP/1.1. HTTP/2 upstreams are not supported.
-- `X-Forwarded-For` is rebuilt with the resolved client address and the hop-by-hop headers are
-  stripped; the forwarded headers are not configurable. `security.trustProxy` decides whether the
-  incoming `X-Forwarded-For` is trusted (it is ignored by default).
+- The proxy rebuilds the forwarding headers with the resolved client and request information:
+  `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto` and `Forwarded`. Incoming values of
+  those headers are stripped and can never be spoofed. `security.proxyHeaders: false` keeps the
+  rebuilt `X-Forwarded-For` but omits the extra forwarding headers, and an unsafe `Host` is left
+  out. `security.trustProxy` decides whether the incoming `X-Forwarded-For` is trusted (it is
+  ignored by default).
 - TLS upstreams are verified with the **Mozilla roots bundled by `webpki-roots`** by default.
   `security.tls.roots` selects `'bundled'`, `'system'` or `'both'`; `security.tls.ca` adds custom
   certificates on top of the selected roots. `security.tls.insecure` disables verification and is
@@ -77,8 +91,12 @@ front of it or next to it.
   no cookies, sessions, query-string credentials or custom extractors.
 - API keys are hashed at startup and looked up in O(1), so a large number of keys does not slow
   the verification.
-- JWT only supports **HS256** (HMAC-SHA256). There is no RS256/ES256, no `kid`/JWKS, no automatic
-  key rotation, no revocation list and no refresh flow. `exp`, `nbf`, `iss` and `aud` are verified.
+- JWT supports **HS256**, **RS256** and **ES256**. Asymmetric keys are configured statically with
+  `jwt.publicKeys` or `jwt.jwks` as PEM (`SPKI` or `PKCS#1` RSA) or JWK (`RSA` or `EC` P-256) with
+  an optional `kid`; `jwt.algorithms` narrows the accepted algorithms. There is no remote JWKS
+  endpoint (`jwksUri` is rejected), no automatic key rotation, no revocation list and no refresh
+  flow. Other algorithms such as RS512, PS256 or ES384 are not implemented. `exp`, `nbf`, `iss`
+  and `aud` are verified.
 - There is no session store, CSRF protection or login flow.
 
 ## Rate limiting
@@ -100,8 +118,8 @@ front of it or next to it.
 
 - Validation stops at the **first error** by default; `validation.collectErrors` reports every
   invalid field at once in `details.errors`.
-- `query` and `params` schemas are flat. Arrays are split by commas (`?tags=a,b,c`) and there is no
-  schema for the items of an array.
+- `query` and `params` schemas are flat. Arrays are split by commas (`?tags=a,b,c`) and the
+  elements can be validated with `items` and `uniqueItems`, just like body arrays.
 - String values are converted to the declared type in every source. A JSON body normally already
   carries its types, so the conversion mostly matters for `query` and `params`.
 - The request is **not mutated**: the validated copies are returned and assigned to the context.
@@ -113,9 +131,12 @@ front of it or next to it.
 
 ## Routing, hooks and RPC
 
-- `before`, `after` and `notFound` exist globally **and per route** (`before`/`after` inside a
-  route definition). There are no route groups or mounting. `before` short-circuits when it
-  returns a value; `after` wraps the result.
+- `before`, `after` and `notFound` exist globally, per route and per group (`group()` and
+  `App.group()`). A group prefixes its routes and merges `auth` (`permissions`, `anyOf`,
+  `public`) and hooks: global → group → route on the way in, and the reverse on the way back.
+  Groups cannot declare reserved schema options such as `security`, `proxy` or `static` inside
+  their route map, and there is no host-based or wildcard mounting. `before` short-circuits when
+  it returns a value; `after` wraps the result.
 - The `405 Method Not Allowed` is answered before the static files, the proxy and the SPA, and the
   `notFound` hook does not run for it. The `Allow` header lists the registered methods.
 - A plain function under a path key (`'/path': handler`) is registered for **`GET` only**. Use the
@@ -129,9 +150,9 @@ front of it or next to it.
 
 ## Imperative API
 
-`new App()` covers routes, static files, `staticOptions`, `spa`, `cache`, `proxy`, `cors`,
-`security`, `notFound`, `before`, `after`, `listen()` and `close()`. `app.static()` validates that
-the directory exists at registration time.
+`new App()` covers routes, `group()`, static files, `staticOptions`, `spa`, `cache`, `proxy`,
+`cors`, `security`, `notFound`, `before`, `after`, `handleSignals()`, `listen()` and `close()`.
+`app.static()` validates that the directory exists at registration time.
 
 ## CORS and browser protections
 
@@ -140,9 +161,13 @@ the directory exists at registration time.
   credentials the origin of the request is echoed, because `*` cannot be combined with
   credentials.
 - The preflight is answered before authentication but after the rate limit.
-- There is no CSRF protection, no HSTS, no Content-Security-Policy and no IP allowlist. The default
-  browser headers are only `X-Content-Type-Options`, `X-Frame-Options`, `X-XSS-Protection` and
-  `Referrer-Policy`.
+- There is no CSRF protection. `security.headers: false` disables every browser security header,
+  and an object overrides individual values or omits them with `false`; `Content-Security-Policy`
+  and `Strict-Transport-Security` are only sent when configured. The default browser headers are
+  `X-Content-Type-Options`, `X-Frame-Options`, `X-XSS-Protection` and `Referrer-Policy`.
+- IP access rules are configured with `security.allowIps` and `security.denyIps` (IPs or CIDR
+  ranges; deny wins over allow) and are evaluated against the resolved client IP. There is no
+  per-route IP policy and no dynamic firewall or fail2ban integration.
 
 ## Platform and packaging
 
@@ -151,5 +176,5 @@ the directory exists at registration time.
   the published artifacts.
 - The package is **ESM only**: there is no CommonJS entry point.
 - **Node.js 26 or newer** is required.
-- Logging, persistence, clustering, hot reload and configuration files are left to the
+- Structured logging, persistence, clustering, hot reload and configuration files are left to the
   application.

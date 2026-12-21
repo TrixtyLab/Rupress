@@ -75,6 +75,65 @@ impl TrustProxy {
 }
 
 /**
+ * Browser security headers sent by the server.
+ *
+ * A missing header is not sent; `SecurityHeadersConfig::default()` keeps the
+ * historical defaults.
+ */
+#[derive(Clone, Debug)]
+pub struct SecurityHeadersConfig {
+    pub content_security_policy: Option<String>,
+    pub strict_transport_security: Option<String>,
+    pub frame_options: Option<String>,
+    pub referrer_policy: Option<String>,
+    pub x_content_type_options: Option<String>,
+    pub x_xss_protection: Option<String>,
+}
+
+impl Default for SecurityHeadersConfig {
+    fn default() -> Self {
+        Self {
+            content_security_policy: None,
+            strict_transport_security: None,
+            frame_options: Some("SAMEORIGIN".to_string()),
+            referrer_policy: Some("strict-origin-when-cross-origin".to_string()),
+            x_content_type_options: Some("nosniff".to_string()),
+            x_xss_protection: Some("0".to_string()),
+        }
+    }
+}
+
+/**
+ * Parses a list of IP addresses and CIDR ranges from the JavaScript options.
+ */
+pub fn parse_ip_rules(entries: &[String], option: &str) -> Result<Vec<IpNet>, String> {
+    let mut networks = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        let entry = entry.trim();
+
+        if entry.is_empty() {
+            continue;
+        }
+
+        let network = if let Ok(network) = entry.parse::<IpNet>() {
+            network
+        } else if let Ok(address) = entry.parse::<IpAddr>() {
+            IpNet::from(address)
+        } else {
+            return Err(format!(
+                "Invalid {} entry '{}': expected an IP address or a CIDR range.",
+                option, entry
+            ));
+        };
+
+        networks.push(network);
+    }
+
+    Ok(networks)
+}
+
+/**
  * Security configuration for DDoS, body size limits, and browser protection headers.
  */
 #[derive(Clone, Debug)]
@@ -87,10 +146,34 @@ pub struct SecurityConfig {
     /// same NAT do not share the quota.
     pub rate_limit_key_by: Vec<String>,
     pub max_body_size: usize,
-    pub enable_security_headers: bool,
+    pub headers: SecurityHeadersConfig,
     pub auth: AuthConfig,
     pub tls: TlsConfig,
     pub trust_proxy: TrustProxy,
+    /// When present, only the listed addresses and CIDR ranges are allowed.
+    pub allow_ips: Option<Vec<IpNet>>,
+    /// The listed addresses and CIDR ranges are always rejected.
+    pub deny_ips: Vec<IpNet>,
+    pub proxy_headers: bool,
+    pub access_log: bool,
+    pub request_id: bool,
+}
+
+impl SecurityConfig {
+    /**
+     * Checks the allow and deny rules for a resolved client address.
+     */
+    pub fn is_ip_allowed(&self, address: &IpAddr) -> bool {
+        if self.deny_ips.iter().any(|network| network.contains(address)) {
+            return false;
+        }
+
+        if let Some(allow) = &self.allow_ips {
+            return allow.iter().any(|network| network.contains(address));
+        }
+
+        true
+    }
 }
 
 impl Default for SecurityConfig {
@@ -101,10 +184,15 @@ impl Default for SecurityConfig {
             rate_limit_window: Duration::from_secs(10),
             rate_limit_key_by: Vec::new(),
             max_body_size: 10 * 1024 * 1024,
-            enable_security_headers: true,
+            headers: SecurityHeadersConfig::default(),
             auth: AuthConfig::default(),
             tls: TlsConfig::default(),
             trust_proxy: TrustProxy::Disabled,
+            allow_ips: None,
+            deny_ips: Vec::new(),
+            proxy_headers: true,
+            access_log: false,
+            request_id: false,
         }
     }
 }

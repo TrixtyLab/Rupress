@@ -235,8 +235,9 @@ fn strip_hop_by_hop(headers: &HeaderMap) -> HeaderMap {
         {
             continue;
         }
-        // The address of the client is set by the proxy, never by the client.
-        if name.as_str().eq_ignore_ascii_case("x-forwarded-for")
+        // The forwarding information is set by the proxy, never by the client.
+        if name.as_str().eq_ignore_ascii_case("forwarded")
+            || name.as_str().eq_ignore_ascii_case("x-forwarded-for")
             || name.as_str().eq_ignore_ascii_case("x-forwarded-host")
             || name.as_str().eq_ignore_ascii_case("x-forwarded-proto")
         {
@@ -246,6 +247,63 @@ fn strip_hop_by_hop(headers: &HeaderMap) -> HeaderMap {
     }
 
     forwarded
+}
+
+/**
+ * Extracts a host value that can safely be echoed in a forwarded header.
+ */
+fn sanitized_host(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(HOST)?.to_str().ok()?.trim();
+
+    if value.is_empty() || value.len() > 255 {
+        return None;
+    }
+
+    let valid = value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':' | b'[' | b']' | b'_')
+    });
+
+    if valid {
+        Some(value.to_string())
+    } else {
+        None
+    }
+}
+
+/**
+ * The protocol of the connection used by the client: this listener is plain HTTP.
+ */
+fn sanitized_proto(proto: &str) -> &'static str {
+    if proto.eq_ignore_ascii_case("https") {
+        "https"
+    } else {
+        "http"
+    }
+}
+
+/**
+ * Builds an RFC 7239 `Forwarded` value from the original request metadata.
+ */
+fn forwarded_header_value(
+    host: Option<&str>,
+    proto: &str,
+    client_ip: Option<IpAddr>,
+) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+
+    if let Some(ip) = client_ip {
+        match ip {
+            IpAddr::V4(address) => parts.push(format!("for={}", address)),
+            IpAddr::V6(address) => parts.push(format!("for=\"[{}]\"", address)),
+        }
+    }
+
+    if let Some(host) = host {
+        parts.push(format!("host=\"{}\"", host));
+    }
+
+    parts.push(format!("proto={}", sanitized_proto(proto)));
+    parts.join("; ")
 }
 
 /**
@@ -301,6 +359,16 @@ async fn connect_upstream(
 }
 
 /**
+ * Options shared by the HTTP and upgrade forwarding paths.
+ */
+pub struct ForwardOptions<'a> {
+    pub tls: &'a TlsConfig,
+    pub client_ip: Option<IpAddr>,
+    pub proxy_headers: bool,
+    pub proto: &'a str,
+}
+
+/**
  * Forwards a regular HTTP request to the upstream server.
  */
 pub async fn forward(
@@ -309,10 +377,10 @@ pub async fn forward(
     uri: &Uri,
     headers: &HeaderMap,
     body: Bytes,
-    tls_config: &TlsConfig,
-    client_ip: Option<IpAddr>,
+    options: ForwardOptions<'_>,
 ) -> Result<Response<Full<Bytes>>, String> {
-    let io = TokioIo::new(connect_upstream(upstream, tls_config).await?);
+    let original_host = sanitized_host(headers);
+    let io = TokioIo::new(connect_upstream(upstream, options.tls).await?);
 
     let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
         .await
@@ -333,8 +401,24 @@ pub async fn forward(
 
     // The address of the client is forwarded to the upstream, replacing the value
     // that the client could have sent: it must not be forgeable.
-    if let Some(ip) = client_ip {
+    if let Some(ip) = options.client_ip {
         builder = builder.header("x-forwarded-for", ip.to_string());
+    }
+
+    if options.proxy_headers {
+        if let Some(host) = &original_host {
+            builder = builder.header("x-forwarded-host", host.as_str());
+        }
+
+        builder = builder.header("x-forwarded-proto", sanitized_proto(options.proto));
+        builder = builder.header(
+            "forwarded",
+            forwarded_header_value(
+                original_host.as_deref(),
+                options.proto,
+                options.client_ip,
+            ),
+        );
     }
 
     let request = builder
@@ -403,10 +487,10 @@ pub async fn handshake(
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
-    tls_config: &TlsConfig,
-    client_ip: Option<IpAddr>,
+    options: ForwardOptions<'_>,
 ) -> Result<(UpstreamIo, Vec<u8>, usize), String> {
-    let mut stream = connect_upstream(upstream, tls_config).await?;
+    let original_host = sanitized_host(headers);
+    let mut stream = connect_upstream(upstream, options.tls).await?;
 
     let path = uri
         .path_and_query()
@@ -422,7 +506,8 @@ pub async fn handshake(
             || name == TRANSFER_ENCODING
             || name == UPGRADE
             || name == hyper::header::CONTENT_LENGTH
-            // The address of the client is set by the proxy, never by the client.
+            // The forwarding information is set by the proxy, never by the client.
+            || name.as_str().eq_ignore_ascii_case("forwarded")
             || name.as_str().eq_ignore_ascii_case("x-forwarded-for")
             || name.as_str().eq_ignore_ascii_case("x-forwarded-host")
             || name.as_str().eq_ignore_ascii_case("x-forwarded-proto")
@@ -436,8 +521,23 @@ pub async fn handshake(
         ));
     }
 
-    if let Some(ip) = client_ip {
+    if let Some(ip) = options.client_ip {
         request.push_str(&format!("X-Forwarded-For: {}\r\n", ip));
+    }
+
+    if options.proxy_headers {
+        if let Some(host) = &original_host {
+            request.push_str(&format!("X-Forwarded-Host: {}\r\n", host));
+        }
+
+        request.push_str(&format!(
+            "X-Forwarded-Proto: {}\r\n",
+            sanitized_proto(options.proto)
+        ));
+        request.push_str(&format!(
+            "Forwarded: {}\r\n",
+            forwarded_header_value(original_host.as_deref(), options.proto, options.client_ip)
+        ));
     }
 
     request.push_str("Connection: Upgrade\r\n");

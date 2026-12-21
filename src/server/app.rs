@@ -9,14 +9,15 @@ use napi_derive::napi;
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
-use crate::auth::{ApiKey, AuthConfig, RouteAuth};
+use crate::auth::{parse_jwt_key, ApiKey, AuthConfig, RouteAuth};
 use crate::proxy::{parse_upstream, ProxyRoute};
 use crate::router::{CorsConfig, MethodRouter};
-use crate::security::{SecurityConfig, TrustProxy};
-use crate::server::{start_server, ServerHandle, ServerOptions};
+use crate::security::{parse_ip_rules, SecurityConfig, SecurityHeadersConfig, TrustProxy};
+use crate::server::{start_server, ServerHandle, ServerOptions, StaticConfig};
 use crate::tls::TlsRootPolicy;
 use crate::types::{
     HandlerTsfn, JsCloseResult, JsCorsOptions, JsProxyRoute, JsResponse, JsSecurityOptions,
+    JsStaticOptions,
 };
 
 /**
@@ -36,7 +37,7 @@ impl Default for App {
 /**
  * Builds the authentication configuration from the options of JavaScript.
  */
-fn build_auth_config(auth: crate::types::JsAuthConfig) -> AuthConfig {
+fn build_auth_config(auth: crate::types::JsAuthConfig) -> std::result::Result<AuthConfig, String> {
     let api_keys = auth
         .api_keys
         .unwrap_or_default()
@@ -53,14 +54,52 @@ fn build_auth_config(auth: crate::types::JsAuthConfig) -> AuthConfig {
         })
         .collect();
 
-    AuthConfig {
+    let mut jwt_keys = Vec::new();
+
+    for (index, key) in auth.jwt_keys.unwrap_or_default().into_iter().enumerate() {
+        let parsed = parse_jwt_key(key)
+            .map_err(|err| format!("Invalid JWT public key #{}: {}", index + 1, err))?;
+        jwt_keys.push(parsed);
+    }
+
+    let mut config = AuthConfig {
         enabled: true,
         api_keys,
         jwt_secret: auth.jwt_secret,
+        jwt_algorithms: auth.jwt_algorithms.unwrap_or_default(),
+        jwt_keys,
         jwt_issuer: auth.jwt_issuer,
         jwt_audience: auth.jwt_audience,
         allow_anonymous: auth.allow_anonymous.unwrap_or(false),
+    };
+
+    config.finalize_jwt_config()?;
+
+    Ok(config)
+}
+
+/**
+ * Verifies that every configured security header value can be serialized.
+ */
+fn validate_security_headers(headers: &SecurityHeadersConfig) -> std::result::Result<(), String> {
+    let values = [
+        ("content-security-policy", &headers.content_security_policy),
+        ("strict-transport-security", &headers.strict_transport_security),
+        ("x-frame-options", &headers.frame_options),
+        ("referrer-policy", &headers.referrer_policy),
+        ("x-content-type-options", &headers.x_content_type_options),
+        ("x-xss-protection", &headers.x_xss_protection),
+    ];
+
+    for (name, value) in values {
+        if let Some(value) = value {
+            hyper::header::HeaderValue::from_str(value).map_err(|_| {
+                format!("Invalid value for the security header '{}'.", name)
+            })?;
+        }
     }
+
+    Ok(())
 }
 
 /**
@@ -76,7 +115,7 @@ pub struct App {
     spa_fallback: Option<String>,
     cache_max_age: u32,
     cache_immutable_max_age: u32,
-    static_max_bytes: u64,
+    static_config: StaticConfig,
     server: tokio::sync::Mutex<Option<ServerHandle>>,
 }
 
@@ -93,7 +132,7 @@ impl App {
             spa_fallback: None,
             cache_max_age: 3600,
             cache_immutable_max_age: 31_536_000,
-            static_max_bytes: 32 * 1024 * 1024,
+            static_config: StaticConfig::default(),
             server: tokio::sync::Mutex::new(None),
         }
     }
@@ -123,11 +162,34 @@ impl App {
         if let Some(max_body) = options.max_body_size_bytes {
             sec.max_body_size = max_body as usize;
         }
-        if let Some(headers_enabled) = options.enable_security_headers {
-            sec.enable_security_headers = headers_enabled;
+        if let Some(headers) = options.headers {
+            let headers = SecurityHeadersConfig {
+                content_security_policy: headers.content_security_policy,
+                strict_transport_security: headers.strict_transport_security,
+                frame_options: headers.frame_options,
+                referrer_policy: headers.referrer_policy,
+                x_content_type_options: headers.x_content_type_options,
+                x_xss_protection: headers.x_xss_protection,
+            };
+
+            validate_security_headers(&headers).map_err(Error::from_reason)?;
+            sec.headers = headers;
+        }
+        if let Some(allow_ips) = options.allow_ips {
+            let networks =
+                parse_ip_rules(&allow_ips, "security.allowIps").map_err(Error::from_reason)?;
+            sec.allow_ips = if networks.is_empty() {
+                None
+            } else {
+                Some(networks)
+            };
+        }
+        if let Some(deny_ips) = options.deny_ips {
+            sec.deny_ips =
+                parse_ip_rules(&deny_ips, "security.denyIps").map_err(Error::from_reason)?;
         }
         if let Some(auth) = options.auth {
-            sec.auth = build_auth_config(auth);
+            sec.auth = build_auth_config(auth).map_err(Error::from_reason)?;
         }
         if let Some(tls) = options.tls {
             sec.tls.insecure = tls.insecure.unwrap_or(false);
@@ -141,6 +203,15 @@ impl App {
         }
         if let Some(trust_proxy) = options.trust_proxy {
             sec.trust_proxy = TrustProxy::from_list(&trust_proxy).map_err(Error::from_reason)?;
+        }
+        if let Some(proxy_headers) = options.proxy_headers {
+            sec.proxy_headers = proxy_headers;
+        }
+        if let Some(access_log) = options.access_log {
+            sec.access_log = access_log;
+        }
+        if let Some(request_id) = options.request_id {
+            sec.request_id = request_id;
         }
 
         Ok(())
@@ -212,6 +283,7 @@ impl App {
     }
 
     #[napi]
+    #[allow(clippy::too_many_arguments)]
     pub fn register_route(
         &mut self,
         method: String,
@@ -220,6 +292,7 @@ impl App {
         permissions: Option<Vec<String>>,
         any_of: Option<Vec<String>>,
         public: Option<bool>,
+        any_of_groups: Option<Vec<Vec<String>>>,
     ) -> Result<()> {
         // The queue is bounded: if the JavaScript event loop is blocked, the pending
         // dispatches are rejected instead of growing the heap without limits.
@@ -239,6 +312,7 @@ impl App {
                 RouteAuth {
                     permissions: permissions.unwrap_or_default(),
                     any_of: any_of.unwrap_or_default(),
+                    any_of_groups: any_of_groups.unwrap_or_default(),
                     public: public.unwrap_or(false),
                 },
             )
@@ -249,32 +323,32 @@ impl App {
 
     #[napi]
     pub fn get(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>, public: Option<bool>) -> Result<()> {
-        self.register_route("GET".to_string(), path, handler, permissions, any_of, public)
+        self.register_route("GET".to_string(), path, handler, permissions, any_of, public, None)
     }
 
     #[napi]
     pub fn post(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>, public: Option<bool>) -> Result<()> {
-        self.register_route("POST".to_string(), path, handler, permissions, any_of, public)
+        self.register_route("POST".to_string(), path, handler, permissions, any_of, public, None)
     }
 
     #[napi]
     pub fn put(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>, public: Option<bool>) -> Result<()> {
-        self.register_route("PUT".to_string(), path, handler, permissions, any_of, public)
+        self.register_route("PUT".to_string(), path, handler, permissions, any_of, public, None)
     }
 
     #[napi]
     pub fn delete(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>, public: Option<bool>) -> Result<()> {
-        self.register_route("DELETE".to_string(), path, handler, permissions, any_of, public)
+        self.register_route("DELETE".to_string(), path, handler, permissions, any_of, public, None)
     }
 
     #[napi]
     pub fn patch(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>, public: Option<bool>) -> Result<()> {
-        self.register_route("PATCH".to_string(), path, handler, permissions, any_of, public)
+        self.register_route("PATCH".to_string(), path, handler, permissions, any_of, public, None)
     }
 
     #[napi]
     pub fn all(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>, public: Option<bool>) -> Result<()> {
-        self.register_route("ALL".to_string(), path, handler, permissions, any_of, public)
+        self.register_route("ALL".to_string(), path, handler, permissions, any_of, public, None)
     }
 
     #[napi]
@@ -341,7 +415,41 @@ impl App {
             ));
         }
 
-        self.static_max_bytes = u64::from(max_bytes);
+        self.static_config.max_bytes = u64::from(max_bytes);
+        Ok(())
+    }
+
+    /**
+     * Updates the options of the static file handler.
+     */
+    #[napi]
+    pub fn set_static_options(&mut self, options: JsStaticOptions) -> Result<()> {
+        if let Some(max_bytes) = options.max_bytes {
+            if max_bytes == 0 {
+                return Err(Error::from_reason(
+                    "The static size limit must be greater than zero.",
+                ));
+            }
+
+            self.static_config.max_bytes = u64::from(max_bytes);
+        }
+
+        if let Some(precompressed) = options.precompressed {
+            self.static_config.precompressed = precompressed;
+        }
+        if let Some(enabled) = options.compression_enabled {
+            self.static_config.compression_enabled = enabled;
+        }
+        if let Some(threshold) = options.compression_threshold {
+            self.static_config.compression_threshold = u64::from(threshold);
+        }
+        if let Some(gzip) = options.compression_gzip {
+            self.static_config.compression_gzip = gzip;
+        }
+        if let Some(brotli) = options.compression_brotli {
+            self.static_config.compression_brotli = brotli;
+        }
+
         Ok(())
     }
 
@@ -411,7 +519,7 @@ impl App {
                 spa_fallback: self.spa_fallback.clone(),
                 cache_max_age: self.cache_max_age,
                 cache_immutable_max_age: self.cache_immutable_max_age,
-                static_max_bytes: self.static_max_bytes,
+                static_config: self.static_config.clone(),
             },
         )
         .await

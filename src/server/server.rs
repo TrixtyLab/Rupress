@@ -1,19 +1,20 @@
 use std::collections::HashMap;
+use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper::header::{
-    HeaderName, HeaderValue, ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_CREDENTIALS,
+    HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_CREDENTIALS,
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD, CONTENT_RANGE, ETAG, IF_MODIFIED_SINCE,
-    IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED, ORIGIN, RANGE, VARY,
+    ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD, CONTENT_ENCODING, CONTENT_RANGE, ETAG,
+    IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED, ORIGIN, RANGE, VARY,
 };
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -28,7 +29,7 @@ use crate::auth::{AuthError, AuthUser};
 use crate::mime::{cache_control, get_mime_type};
 use crate::proxy::{self, ProxyRoute};
 use crate::router::{CorsConfig, MethodRouter};
-use crate::security::{resolve_client_ip, RateLimiter, SecurityConfig};
+use crate::security::{resolve_client_ip, RateLimiter, SecurityConfig, SecurityHeadersConfig};
 use crate::types::{JsDispatchPayload, JsRequest, JsResponse, JsUser, RouteMatch};
 use crate::url::{decode_path, parse_query, parse_query_multi};
 
@@ -53,18 +54,29 @@ const MAX_HEADERS: usize = 100;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /**
- * Attaches standard browser security headers to mitigate XSS, clickjacking, and MIME sniffing.
+ * Attaches the configured browser security headers to a response.
  */
 fn apply_security_headers(
     mut builder: hyper::http::response::Builder,
-    enabled: bool,
+    headers: &SecurityHeadersConfig,
 ) -> hyper::http::response::Builder {
-    if enabled {
-        builder = builder
-            .header("x-content-type-options", "nosniff")
-            .header("x-frame-options", "SAMEORIGIN")
-            .header("x-xss-protection", "0")
-            .header("referrer-policy", "strict-origin-when-cross-origin");
+    if let Some(value) = &headers.content_security_policy {
+        builder = builder.header("content-security-policy", value.as_str());
+    }
+    if let Some(value) = &headers.strict_transport_security {
+        builder = builder.header("strict-transport-security", value.as_str());
+    }
+    if let Some(value) = &headers.frame_options {
+        builder = builder.header("x-frame-options", value.as_str());
+    }
+    if let Some(value) = &headers.referrer_policy {
+        builder = builder.header("referrer-policy", value.as_str());
+    }
+    if let Some(value) = &headers.x_content_type_options {
+        builder = builder.header("x-content-type-options", value.as_str());
+    }
+    if let Some(value) = &headers.x_xss_protection {
+        builder = builder.header("x-xss-protection", value.as_str());
     }
     builder
 }
@@ -201,7 +213,7 @@ fn json_error_response(
     message: &str,
     path: Option<&str>,
     cors: &CorsContext,
-    security_headers: bool,
+    security_headers: &SecurityHeadersConfig,
 ) -> Response<Full<Bytes>> {
     let mut builder = Response::builder()
         .status(status)
@@ -617,6 +629,214 @@ fn if_range_matches(header: &str, etag: &str, modified: Option<SystemTime>) -> b
 }
 
 /**
+ * Options of the static file handler.
+ */
+#[derive(Clone, Debug)]
+pub struct StaticConfig {
+    pub max_bytes: u64,
+    pub precompressed: bool,
+    pub compression_enabled: bool,
+    pub compression_threshold: u64,
+    pub compression_gzip: bool,
+    pub compression_brotli: bool,
+}
+
+impl Default for StaticConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: 32 * 1024 * 1024,
+            precompressed: true,
+            compression_enabled: false,
+            compression_threshold: 1024,
+            compression_gzip: true,
+            compression_brotli: true,
+        }
+    }
+}
+
+/**
+ * Cache policy applied to the static responses.
+ */
+#[derive(Clone, Copy)]
+struct StaticCachePolicy {
+    max_age: u32,
+    immutable_max_age: u32,
+}
+
+/**
+ * The content coding of a static file representation.
+ */
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StaticEncoding {
+    Identity,
+    Brotli,
+    Gzip,
+}
+
+impl StaticEncoding {
+    fn header_value(self) -> Option<&'static str> {
+        match self {
+            Self::Identity => None,
+            Self::Brotli => Some("br"),
+            Self::Gzip => Some("gzip"),
+        }
+    }
+
+    fn etag_suffix(self) -> Option<&'static str> {
+        match self {
+            Self::Identity => None,
+            Self::Brotli => Some("br"),
+            Self::Gzip => Some("gzip"),
+        }
+    }
+}
+
+/**
+ * Builds the ETag of a representation, with an encoding suffix inside the quotes.
+ */
+fn representation_etag(metadata: &std::fs::Metadata, encoding: StaticEncoding) -> String {
+    let base = file_etag(metadata);
+
+    match encoding.etag_suffix() {
+        Some(suffix) => format!("{}-{}\"", base.trim_end_matches('"'), suffix),
+        None => base,
+    }
+}
+
+/**
+ * Reads the quality of an encoding from the `Accept-Encoding` header(s).
+ */
+fn accept_encoding_quality(
+    request_headers: &hyper::HeaderMap,
+    encoding: &str,
+) -> f32 {
+    let mut explicit: Option<f32> = None;
+    let mut wildcard: Option<f32> = None;
+
+    for value in request_headers.get_all(ACCEPT_ENCODING).iter() {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+
+        for entry in text.split(',') {
+            let entry = entry.trim();
+
+            if entry.is_empty() {
+                continue;
+            }
+
+            let mut pieces = entry.split(';');
+            let raw_name = pieces.next().unwrap_or("").trim().to_ascii_lowercase();
+            let name = if raw_name == "x-gzip" {
+                "gzip".to_string()
+            } else {
+                raw_name
+            };
+
+            let mut quality = 1.0_f32;
+
+            for param in pieces {
+                let param = param.trim();
+
+                if let Some((key, value)) = param.split_once('=') {
+                    if key.trim().eq_ignore_ascii_case("q") {
+                        quality = value
+                            .trim()
+                            .parse::<f32>()
+                            .ok()
+                            .filter(|quality| {
+                                quality.is_finite() && *quality >= 0.0 && *quality <= 1.0
+                            })
+                            .unwrap_or(0.0);
+                    }
+                }
+            }
+
+            if name == "*" {
+                wildcard = Some(wildcard.map_or(quality, |current| current.max(quality)));
+            } else if name == encoding {
+                explicit = Some(explicit.map_or(quality, |current| current.max(quality)));
+            }
+        }
+    }
+
+    explicit.or(wildcard).unwrap_or(0.0)
+}
+
+/**
+ * Builds the path of the precompressed sibling of a static file.
+ */
+fn sibling_path(file_path: &Path, suffix: &str) -> PathBuf {
+    let mut path = file_path.as_os_str().to_os_string();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
+/**
+ * Finds and validates the precompressed sibling of a static file.
+ */
+fn precompressed_sibling(
+    file_path: &Path,
+    encoding: StaticEncoding,
+) -> Option<(PathBuf, std::fs::Metadata)> {
+    let suffix = match encoding {
+        StaticEncoding::Brotli => ".br",
+        StaticEncoding::Gzip => ".gz",
+        StaticEncoding::Identity => return None,
+    };
+
+    let canonical = sibling_path(file_path, suffix).canonicalize().ok()?;
+
+    if canonical.parent() != file_path.parent() {
+        return None;
+    }
+
+    let metadata = std::fs::metadata(&canonical).ok()?;
+
+    if metadata.is_file() {
+        Some((canonical, metadata))
+    } else {
+        None
+    }
+}
+
+/**
+ * Compresses a static file representation on the fly.
+ */
+fn compress_static_data(encoding: StaticEncoding, data: &[u8]) -> Option<Vec<u8>> {
+    match encoding {
+        StaticEncoding::Gzip => {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(data).ok()?;
+            encoder.finish().ok()
+        }
+        StaticEncoding::Brotli => {
+            let mut writer = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
+            writer.write_all(data).ok()?;
+            Some(writer.into_inner())
+        }
+        StaticEncoding::Identity => None,
+    }
+}
+
+/**
+ * Chooses the dynamic encoding with the highest client preference (br wins ties).
+ */
+fn preferred_dynamic_encoding(brotli_quality: f32, gzip_quality: f32) -> Option<StaticEncoding> {
+    match (brotli_quality > 0.0, gzip_quality > 0.0) {
+        (true, true) => Some(if brotli_quality >= gzip_quality {
+            StaticEncoding::Brotli
+        } else {
+            StaticEncoding::Gzip
+        }),
+        (true, false) => Some(StaticEncoding::Brotli),
+        (false, true) => Some(StaticEncoding::Gzip),
+        (false, false) => None,
+    }
+}
+
+/**
  * Builds the response of a static file, with its MIME type, cache policy,
  * validators and (optionally) a partial range.
  */
@@ -625,22 +845,93 @@ async fn build_static_response(
     request_path: &str,
     request_headers: &hyper::HeaderMap,
     cors: &CorsContext,
-    security_headers: bool,
-    cache_max_age: u32,
-    cache_immutable_max_age: u32,
-    max_bytes: u64,
+    security_headers: &SecurityHeadersConfig,
+    cache_policy: StaticCachePolicy,
+    static_config: &StaticConfig,
 ) -> StaticResponse {
-    let Ok(metadata) = tokio::fs::metadata(file_path).await else {
+    let Ok(base_path) = file_path.canonicalize() else {
         return StaticResponse::NotFound;
     };
 
-    if metadata.len() > max_bytes {
+    let Ok(base_metadata) = tokio::fs::metadata(&base_path).await else {
+        return StaticResponse::NotFound;
+    };
+
+    if !base_metadata.is_file() {
+        return StaticResponse::NotFound;
+    }
+
+    let brotli_quality = accept_encoding_quality(request_headers, "br");
+    let gzip_quality = accept_encoding_quality(request_headers, "gzip");
+    let vary_enabled = static_config.precompressed || static_config.compression_enabled;
+
+    let mut representation: Option<(PathBuf, std::fs::Metadata, StaticEncoding)> = None;
+
+    if static_config.precompressed {
+        let mut candidates: Vec<(StaticEncoding, f32)> = Vec::new();
+
+        if brotli_quality > 0.0 {
+            candidates.push((StaticEncoding::Brotli, brotli_quality));
+        }
+        if gzip_quality > 0.0 {
+            candidates.push((StaticEncoding::Gzip, gzip_quality));
+        }
+
+        // The sort is stable: br keeps the preference when the qualities tie.
+        candidates.sort_by(|left, right| {
+            right
+                .1
+                .partial_cmp(&left.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        for (candidate, _) in candidates {
+            if let Some((path, metadata)) = precompressed_sibling(&base_path, candidate) {
+                representation = Some((path, metadata, candidate));
+                break;
+            }
+        }
+    }
+
+    let (chosen_path, metadata, mut encoding) = representation.unwrap_or_else(|| {
+        (
+            base_path.clone(),
+            base_metadata,
+            StaticEncoding::Identity,
+        )
+    });
+
+    if metadata.len() > static_config.max_bytes {
         return StaticResponse::TooLarge;
     }
 
-    let Ok(data) = tokio::fs::read(file_path).await else {
+    let Ok(mut data) = tokio::fs::read(&chosen_path).await else {
         return StaticResponse::NotFound;
     };
+
+    if encoding == StaticEncoding::Identity
+        && static_config.compression_enabled
+        && !request_headers.contains_key(RANGE)
+        && (data.len() as u64) >= static_config.compression_threshold
+    {
+        let brotli_quality = if static_config.compression_brotli {
+            brotli_quality
+        } else {
+            0.0
+        };
+        let gzip_quality = if static_config.compression_gzip {
+            gzip_quality
+        } else {
+            0.0
+        };
+
+        if let Some(dynamic) = preferred_dynamic_encoding(brotli_quality, gzip_quality) {
+            if let Some(compressed) = compress_static_data(dynamic, &data) {
+                data = compressed;
+                encoding = dynamic;
+            }
+        }
+    }
 
     let length = data.len() as u64;
     let mime_type = get_mime_type(file_path);
@@ -648,8 +939,12 @@ async fn build_static_response(
         .file_name()
         .map(|value| value.to_string_lossy().to_string())
         .unwrap_or_default();
-    let cache = cache_control(&file_name, cache_max_age, cache_immutable_max_age);
-    let etag = file_etag(&metadata);
+    let cache = cache_control(
+        &file_name,
+        cache_policy.max_age,
+        cache_policy.immutable_max_age,
+    );
+    let etag = representation_etag(&metadata, encoding);
     let last_modified = metadata.modified().ok();
     let last_modified_header = last_modified.map(httpdate::fmt_http_date);
 
@@ -686,6 +981,14 @@ async fn build_static_response(
 
         if let Some(last_modified) = &last_modified_header {
             builder = builder.header(LAST_MODIFIED, last_modified);
+        }
+
+        if let Some(content_encoding) = encoding.header_value() {
+            builder = builder.header(CONTENT_ENCODING, content_encoding);
+        }
+
+        if vary_enabled {
+            builder = builder.header(VARY, "Accept-Encoding");
         }
 
         builder = builder.header("cache-control", cache);
@@ -732,6 +1035,12 @@ async fn build_static_response(
             .headers_mut()
             .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
 
+        if vary_enabled {
+            response
+                .headers_mut()
+                .append(VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+
         return StaticResponse::Found(response);
     }
 
@@ -740,6 +1049,14 @@ async fn build_static_response(
         .header("cache-control", cache)
         .header(ETAG, etag)
         .header(ACCEPT_RANGES, "bytes");
+
+    if let Some(content_encoding) = encoding.header_value() {
+        builder = builder.header(CONTENT_ENCODING, content_encoding);
+    }
+
+    if vary_enabled {
+        builder = builder.header(VARY, "Accept-Encoding");
+    }
 
     if let Some(last_modified) = &last_modified_header {
         builder = builder.header(LAST_MODIFIED, last_modified);
@@ -779,7 +1096,7 @@ async fn build_static_response(
 fn static_file_too_large_response(
     path: &str,
     cors: &CorsContext,
-    security_headers: bool,
+    security_headers: &SecurityHeadersConfig,
 ) -> Response<Full<Bytes>> {
     json_error_response(
         StatusCode::PAYLOAD_TOO_LARGE,
@@ -834,8 +1151,73 @@ fn hex_encode(bytes: &[u8]) -> String {
 struct ResponseContext {
     path: String,
     cors: CorsContext,
-    security_headers: bool,
+    security_headers: SecurityHeadersConfig,
+    proxy_headers: bool,
     tls: crate::tls::TlsConfig,
+}
+
+/**
+ * Generates or sanitizes the `X-Request-Id` of a request.
+ *
+ * Only a conservative set of characters is accepted so the value is safe in
+ * logs and headers; empty or fully invalid values are replaced by a generated id.
+ */
+fn resolve_request_id(headers: &hyper::HeaderMap) -> String {
+    if let Some(value) = headers
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+    {
+        let sanitized: String = value
+            .chars()
+            .filter(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
+            })
+            .take(128)
+            .collect();
+
+        if !sanitized.is_empty() {
+            return sanitized;
+        }
+    }
+
+    static REQUEST_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let counter = REQUEST_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+
+    format!("{}-{}-{}", std::process::id(), millis, counter)
+}
+
+/**
+ * Writes one access log line to stderr.
+ */
+fn log_access(
+    method: &str,
+    path: &str,
+    status: u16,
+    elapsed: Duration,
+    request_id: Option<&str>,
+) {
+    match request_id {
+        Some(id) => eprintln!(
+            "{} {} {} {:.2}ms request_id={}",
+            method,
+            path,
+            status,
+            elapsed.as_secs_f64() * 1000.0,
+            id
+        ),
+        None => eprintln!(
+            "{} {} {} {:.2}ms",
+            method,
+            path,
+            status,
+            elapsed.as_secs_f64() * 1000.0
+        ),
+    }
 }
 
 /**
@@ -854,8 +1236,12 @@ async fn forward_to_upstream(
         &parts.uri,
         &parts.headers,
         body,
-        &context.tls,
-        Some(client_ip),
+        proxy::ForwardOptions {
+            tls: &context.tls,
+            client_ip: Some(client_ip),
+            proxy_headers: context.proxy_headers,
+            proto: "http",
+        },
     )
     .await
     {
@@ -867,7 +1253,7 @@ async fn forward_to_upstream(
                 "The upstream server is not available.",
                 Some(&context.path),
                 &context.cors,
-                context.security_headers,
+                &context.security_headers,
             ))
         }
     }
@@ -882,7 +1268,7 @@ pub struct ServerOptions {
     pub spa_fallback: Option<String>,
     pub cache_max_age: u32,
     pub cache_immutable_max_age: u32,
-    pub static_max_bytes: u64,
+    pub static_config: StaticConfig,
 }
 
 /**
@@ -913,7 +1299,7 @@ pub async fn start_server(
     let spa_fallback = options.spa_fallback;
     let cache_max_age = options.cache_max_age;
     let cache_immutable_max_age = options.cache_immutable_max_age;
-    let static_max_bytes = options.static_max_bytes;
+    let static_config = options.static_config;
     let listener = TcpListener::bind(addr).await?;
     let bound_port = listener.local_addr()?.port();
     let rate_limiter = Arc::new(RateLimiter::new(
@@ -958,6 +1344,7 @@ pub async fn start_server(
             let limiter_ref = rate_limiter.clone();
             let proxy_ref = proxy_routes.clone();
             let spa_ref = spa_fallback.clone();
+            let static_config_ref = static_config.clone();
             let peer_ip: IpAddr = peer_addr.ip();
             let mut connection_shutdown = shutdown_rx.clone();
             let connection_active = active_ref.clone();
@@ -972,11 +1359,19 @@ pub async fn start_server(
                     let interim_queue = interim_queue.clone();
                     let proxy_routes = proxy_ref.clone();
                     let spa_fallback = spa_ref.clone();
+                    let static_config = static_config_ref.clone();
 
                     async move {
                         let path = req.uri().path().to_string();
                         let method = req.method().to_string();
+                        let started = Instant::now();
+                        let request_log_id = if sec.request_id {
+                            Some(resolve_request_id(req.headers()))
+                        } else {
+                            None
+                        };
 
+                        let response_result = async {
                         let (cors, static_routes) = {
                             let r = router.read().unwrap_or_else(|e| e.into_inner());
                             (
@@ -997,6 +1392,19 @@ pub async fn start_server(
                         // client.
                         let client_ip = resolve_client_ip(peer_ip, req.headers(), &sec.trust_proxy);
 
+                        // The allow and deny rules are applied before any other
+                        // processing, so a rejected IP cannot reach routes, static
+                        // files, the proxy or the SPA fallback.
+                        if !sec.is_ip_allowed(&client_ip) {
+                            return Ok::<_, hyper::Error>(json_error_response(
+                                StatusCode::FORBIDDEN,
+                                "The client IP address is not allowed to access this server.",
+                                Some(&path),
+                                &cors,
+                                &sec.headers,
+                            ));
+                        }
+
                         // The client is identified by the first configured header that is
                         // present (an API key, for instance) or, when there is none, by its
                         // IP address. The identity is hashed so the raw credential is
@@ -1014,7 +1422,7 @@ pub async fn start_server(
                                 .header("retry-after", retry_after.to_string());
 
                             builder = cors.apply(builder);
-                            builder = apply_security_headers(builder, sec.enable_security_headers);
+                            builder = apply_security_headers(builder, &sec.headers);
 
                             return Ok::<_, hyper::Error>(builder
                                 .body(Full::new(Bytes::from(json_error_body(
@@ -1060,7 +1468,7 @@ pub async fn start_server(
                                 }
                             }
 
-                            builder = apply_security_headers(builder, sec.enable_security_headers);
+                            builder = apply_security_headers(builder, &sec.headers);
                             return Ok::<_, hyper::Error>(
                                 builder.body(Full::new(Bytes::new())).unwrap(),
                             );
@@ -1112,7 +1520,7 @@ pub async fn start_server(
                                     message,
                                     Some(&path),
                                     &cors,
-                                    sec.enable_security_headers,
+                                    &sec.headers,
                                 ));
                             }
                         };
@@ -1128,7 +1536,7 @@ pub async fn start_server(
                                     "This server does not handle WebSocket connections.",
                                     Some(&path),
                                     &cors,
-                                    sec.enable_security_headers,
+                                    &sec.headers,
                                 ));
                             };
 
@@ -1142,8 +1550,12 @@ pub async fn start_server(
                                 &method,
                                 &uri,
                                 &headers,
-                                &sec.tls,
-                                Some(client_ip),
+                                proxy::ForwardOptions {
+                                    tls: &sec.tls,
+                                    client_ip: Some(client_ip),
+                                    proxy_headers: sec.proxy_headers,
+                                    proto: "http",
+                                },
                             )
                             .await;
 
@@ -1156,7 +1568,7 @@ pub async fn start_server(
                                         "Cannot connect to the upstream server.",
                                         Some(&path),
                                         &cors,
-                                        sec.enable_security_headers,
+                                        &sec.headers,
                                     ));
                                 }
                             };
@@ -1173,7 +1585,7 @@ pub async fn start_server(
                                         "The upstream returned an invalid upgrade response.",
                                         Some(&path),
                                         &cors,
-                                        sec.enable_security_headers,
+                                        &sec.headers,
                                     ));
                                 }
                             };
@@ -1222,7 +1634,7 @@ pub async fn start_server(
                                         "The upstream returned an invalid upgrade response.",
                                         Some(&path),
                                         &cors,
-                                        sec.enable_security_headers,
+                                        &sec.headers,
                                     ));
                                 }
                             };
@@ -1255,7 +1667,7 @@ pub async fn start_server(
                                     "The request payload exceeds the maximum size allowed.",
                                     Some(&path),
                                     &cors,
-                                    sec.enable_security_headers,
+                                    &sec.headers,
                                 ));
                             }
                         };
@@ -1274,7 +1686,7 @@ pub async fn start_server(
                                         "The requested resource could not be found on this server.",
                                         Some(&path),
                                         &cors,
-                                        sec.enable_security_headers,
+                                        &sec.headers,
                                     ));
                                 }
 
@@ -1290,10 +1702,12 @@ pub async fn start_server(
                                             &path,
                                             &parts.headers,
                                             &cors,
-                                            sec.enable_security_headers,
-                                            cache_max_age,
-                                            cache_immutable_max_age,
-                                            static_max_bytes,
+                                            &sec.headers,
+                                            StaticCachePolicy {
+                                                max_age: cache_max_age,
+                                                immutable_max_age: cache_immutable_max_age,
+                                            },
+                                            &static_config,
                                         )
                                         .await
                                         {
@@ -1305,7 +1719,7 @@ pub async fn start_server(
                                                     static_file_too_large_response(
                                                         &path,
                                                         &cors,
-                                                        sec.enable_security_headers,
+                                                        &sec.headers,
                                                     ),
                                                 );
                                             }
@@ -1329,7 +1743,8 @@ pub async fn start_server(
                                             ResponseContext {
                                                 path: path.clone(),
                                                 cors: cors.clone(),
-                                                security_headers: sec.enable_security_headers,
+                                                security_headers: sec.headers.clone(),
+                                                proxy_headers: sec.proxy_headers,
                                                 tls: sec.tls.clone(),
                                             },
                                             client_ip,
@@ -1349,10 +1764,12 @@ pub async fn start_server(
                                             &path,
                                             &parts.headers,
                                             &cors,
-                                            sec.enable_security_headers,
-                                            cache_max_age,
-                                            cache_immutable_max_age,
-                                            static_max_bytes,
+                                            &sec.headers,
+                                            StaticCachePolicy {
+                                                max_age: cache_max_age,
+                                                immutable_max_age: cache_immutable_max_age,
+                                            },
+                                            &static_config,
                                         )
                                         .await
                                         {
@@ -1364,7 +1781,7 @@ pub async fn start_server(
                                                     static_file_too_large_response(
                                                         &path,
                                                         &cors,
-                                                        sec.enable_security_headers,
+                                                        &sec.headers,
                                                     ),
                                                 );
                                             }
@@ -1378,7 +1795,7 @@ pub async fn start_server(
                                     "The requested resource could not be found on this server.",
                                     Some(&path),
                                     &cors,
-                                    sec.enable_security_headers,
+                                    &sec.headers,
                                 ))
                             }
                             RouteMatch::MethodNotAllowed(allowed) => {
@@ -1392,7 +1809,7 @@ pub async fn start_server(
                                 }
 
                                 builder = cors.apply(builder);
-                                builder = apply_security_headers(builder, sec.enable_security_headers);
+                                builder = apply_security_headers(builder, &sec.headers);
 
                                 Ok::<_, hyper::Error>(
                                     builder
@@ -1412,7 +1829,7 @@ pub async fn start_server(
                                         "The identity does not have the permissions required by this route.",
                                         Some(&path),
                                         &cors,
-                                        sec.enable_security_headers,
+                                        &sec.headers,
                                     ));
                                 }
 
@@ -1467,7 +1884,7 @@ pub async fn start_server(
                                         "Failed to dispatch to JavaScript handler.",
                                         Some(&path),
                                         &cors,
-                                        sec.enable_security_headers,
+                                        &sec.headers,
                                     ));
                                 }
 
@@ -1483,6 +1900,16 @@ pub async fn start_server(
                                                 if let Some(raw) =
                                                     serialize_interim_response(status, interim.headers.as_ref())
                                                 {
+                                                    if sec.access_log {
+                                                        log_access(
+                                                            &method,
+                                                            &path,
+                                                            status,
+                                                            started.elapsed(),
+                                                            request_log_id.as_deref(),
+                                                        );
+                                                    }
+
                                                     let mut queue = interim_queue.lock().unwrap_or_else(|e| e.into_inner());
                                                     queue.extend_from_slice(&raw);
                                                 }
@@ -1502,7 +1929,7 @@ pub async fn start_server(
 
                                         resp_builder = apply_security_headers(
                                             resp_builder,
-                                            sec.enable_security_headers,
+                                            &sec.headers,
                                         );
 
                                         if let Some(resp_headers) = js_res.headers {
@@ -1553,7 +1980,7 @@ pub async fn start_server(
                                             "Handler aborted without sending response.",
                                             Some(&path),
                                             &cors,
-                                            sec.enable_security_headers,
+                                            &sec.headers,
                                         ))
                                     }
                                     Err(_) => {
@@ -1565,11 +1992,38 @@ pub async fn start_server(
                                             "Gateway Timeout: handler took longer than 30s.",
                                             Some(&path),
                                             &cors,
-                                            sec.enable_security_headers,
+                                            &sec.headers,
                                         ))
                                     }
                                 }
                             }
+                        }
+                        }.await;
+
+                        match response_result {
+                            Ok(mut response) => {
+                                if let Some(id) = &request_log_id {
+                                    if let Ok(value) = HeaderValue::from_str(id) {
+                                        response.headers_mut().insert(
+                                            HeaderName::from_static("x-request-id"),
+                                            value,
+                                        );
+                                    }
+                                }
+
+                                if sec.access_log {
+                                    log_access(
+                                        &method,
+                                        &path,
+                                        response.status().as_u16(),
+                                        started.elapsed(),
+                                        request_log_id.as_deref(),
+                                    );
+                                }
+
+                                Ok::<_, hyper::Error>(response)
+                            }
+                            Err(error) => Err(error),
                         }
                     }
                 });

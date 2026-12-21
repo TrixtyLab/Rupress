@@ -458,17 +458,64 @@ export type ApiKeyDefinition = string | {
 };
 
 /**
+ * A PEM-encoded public key accepted for verifying asymmetric JSON Web Tokens.
+ */
+export interface JwtPublicKey {
+  pem: string;
+  /** Key identifier matched against the `kid` header of the token. */
+  kid?: string;
+  /** Restricts the key to `RS256` or `ES256`. */
+  alg?: string;
+}
+
+/**
+ * A JSON Web Key (JWK) accepted for verifying asymmetric JSON Web Tokens.
+ * RSA keys use `kty: "RSA"` with `n` and `e`; EC keys use `kty: "EC"`,
+ * `crv: "P-256"`, `x` and `y`.
+ */
+export interface JwtJwk {
+  kty: string;
+  kid?: string;
+  alg?: string;
+  crv?: string;
+  n?: string;
+  e?: string;
+  x?: string;
+  y?: string;
+}
+
+export type JwtKey = string | JwtPublicKey | JwtJwk;
+
+/**
+ * Configuration of the JSON Web Token verification.
+ */
+export interface JwtOptions {
+  /** Secret used to verify `HS256` tokens. */
+  secret?: string;
+  /**
+   * Allowlist of accepted algorithms (`HS256`, `RS256`, `ES256`). When omitted
+   * it defaults to `['HS256']` if only a secret is configured, or to the
+   * algorithms of the supplied public keys.
+   */
+  algorithms?: string | string[];
+  issuer?: string;
+  audience?: string;
+  /** Static public keys (PEM or JWK) accepted for `RS256` and `ES256`. */
+  publicKeys?: JwtKey | JwtKey[];
+  /** Static JSON Web Key Set, either a `{ keys }` object or an array of JWKs. */
+  jwks?: { keys: JwtJwk[] } | JwtJwk[];
+  /** Remote JWKS endpoints are not supported; setting this option throws. */
+  jwksUri?: never;
+}
+
+/**
  * Configuration of the authentication layer.
  */
 export interface AuthOptions {
   /** The accepted API keys, indexed by their value. */
   apiKeys?: Record<string, ApiKeyDefinition>;
-  /** Verification of the JSON Web Tokens (only HS256 is supported). */
-  jwt?: {
-    secret: string;
-    issuer?: string;
-    audience?: string;
-  };
+  /** Verification of the JSON Web Tokens (`HS256`, `RS256` and `ES256`). */
+  jwt?: JwtOptions;
   /** Allows the requests without credentials. Default: false. */
   allowAnonymous?: boolean;
 }
@@ -488,10 +535,47 @@ export interface TlsOptions {
   roots?: 'bundled' | 'system' | 'both';
 }
 
+/**
+ * Browser security headers. Use `false` to omit a header.
+ */
+export interface SecurityHeadersOptions {
+  contentSecurityPolicy?: string | false;
+  strictTransportSecurity?: string | false;
+  frameOptions?: string | false;
+  referrerPolicy?: string | false;
+  xContentTypeOptions?: string | false;
+  xXssProtection?: string | false;
+}
+
 export interface SecurityOptions {
   rateLimit?: boolean | RateLimitOptions;
   maxBodySize?: number;
-  headers?: boolean;
+  /**
+   * Browser security headers. `true` or omitted sends the default headers
+   * (`X-Frame-Options`, `Referrer-Policy`, `X-Content-Type-Options` and
+   * `X-XSS-Protection`; CSP and HSTS are opt-in), `false` disables every header
+   * and an object overrides only the supplied ones.
+   */
+  headers?: boolean | SecurityHeadersOptions;
+  /**
+   * IP addresses and CIDR ranges allowed to access the server. An empty list
+   * means no restriction. Denied IPs are rejected first.
+   */
+  allowIps?: string | string[];
+  /** IP addresses and CIDR ranges rejected with `403`. */
+  denyIps?: string | string[];
+  /**
+   * Adds `X-Forwarded-Host`, `X-Forwarded-Proto` and `Forwarded` when proxying
+   * and strips incoming forwarding headers. Default: true.
+   */
+  proxyHeaders?: boolean;
+  /** Writes one line per response to stderr. Default: false. */
+  accessLog?: boolean;
+  /**
+   * Accepts (sanitized) or generates `X-Request-Id`, echoes it in the response
+   * and includes it in the access log. Default: false.
+   */
+  requestId?: boolean;
   auth?: AuthOptions;
   tls?: TlsOptions;
   /**
@@ -537,8 +621,8 @@ export interface RouteOptions {
   params?: FieldsSchema;
   validation?: ValidationOptions;
   auth?: RouteAuth;
-  before?: BeforeHook;
-  after?: AfterHook;
+  before?: BeforeHook | BeforeHook[];
+  after?: AfterHook | AfterHook[];
 }
 
 /**
@@ -551,14 +635,33 @@ export interface CacheOptions {
   immutableMaxAge?: number;
 }
 
+export interface StaticCompressionOptions {
+  /** Minimum size, in bytes, of a file to compress. Default: 1024. */
+  threshold?: number;
+  /** Enables gzip compression of static files. Default: true. */
+  gzip?: boolean;
+  /** Enables brotli compression of static files. Default: true. */
+  brotli?: boolean;
+}
+
 /**
- * Limits of the static file handler.
+ * Limits and delivery options of the static file handler.
  */
 export interface StaticOptions {
   /**
    * Maximum size of a served file, in bytes. Default: 32 MiB.
    */
   maxBytes?: number;
+  /**
+   * Serves sibling `.br`/`.gz` files when the client accepts the encoding.
+   * Default: true.
+   */
+  precompressed?: boolean;
+  /**
+   * Compresses static files on the fly. Disabled by default; `false` disables
+   * it and an object enables it with the given options.
+   */
+  compression?: false | StaticCompressionOptions;
 }
 
 /**
@@ -630,6 +733,10 @@ export interface FieldOptions {
   enum?: any[];
   minItems?: number;
   maxItems?: number;
+  /** Definition validated against every element of an `array` field. */
+  items?: FieldOptions;
+  /** Rejects an `array` field with repeated elements. */
+  uniqueItems?: boolean;
 }
 
 /**
@@ -684,10 +791,36 @@ export interface RouteValidation {
 export interface RouteDefinition extends RouteValidation {
   handler?: RouteHandler;
   auth?: RouteAuth;
-  before?: BeforeHook;
-  after?: AfterHook;
+  before?: BeforeHook | BeforeHook[];
+  after?: AfterHook | AfterHook[];
   [method: string]: any;
 }
+
+/**
+ * Shared options of a route group.
+ */
+export interface GroupOptions {
+  auth?: RouteAuth;
+  before?: BeforeHook | BeforeHook[];
+  after?: AfterHook | AfterHook[];
+}
+
+/**
+ * Routes accepted inside a group: method-prefixed routes, path routes,
+ * `RPC` routes and shorthand path handlers.
+ */
+export type GroupRoutes = Record<string, any>;
+
+/**
+ * Groups routes under a common prefix with shared auth and hooks. The returned
+ * route map is meant to be spread into the schema of `serve()`.
+ */
+export function group(
+  prefix: string,
+  options: GroupOptions,
+  routes: GroupRoutes
+): Record<string, RouteDefinition>;
+export function group(prefix: string, routes: GroupRoutes): Record<string, RouteDefinition>;
 
 export interface ServerSchema {
   port?: number;
@@ -708,6 +841,11 @@ export interface ServerSchema {
   notFound?: (ctx: RequestContext) => HandlerReturn | Promise<HandlerReturn>;
   rpc?: Record<string, ActionHandler>;
   actions?: Record<string, ActionHandler>;
+  /**
+   * Installs one-shot `SIGINT`/`SIGTERM` handlers that close the server.
+   * Default: false.
+   */
+  handleSignals?: boolean;
   [routePattern: string]: any;
 }
 
@@ -726,7 +864,9 @@ export function serve(
 ): Promise<ServerInstance>;
 
 export class App {
-  constructor();
+  constructor(options?: boolean | { handleSignals?: boolean });
+  group(prefix: string, options: GroupOptions, routes: GroupRoutes): this;
+  group(prefix: string, routes: GroupRoutes): this;
   get(path: string, handler: RouteHandler, options?: RouteOptions): this;
   post(path: string, handler: RouteHandler, options?: RouteOptions): this;
   put(path: string, handler: RouteHandler, options?: RouteOptions): this;
@@ -739,7 +879,7 @@ export class App {
   /** Serves the entry point of a single page application. */
   spa(value?: boolean | string): this;
   cache(options: CacheOptions): this;
-  staticOptions(options: StaticOptions & { maxBytes: number }): this;
+  staticOptions(options: StaticOptions): this;
   proxy(routes: ProxyRoutes): this;
   notFound(handler: RouteHandler): this;
   before(hook: BeforeHook): this;
@@ -747,6 +887,8 @@ export class App {
   cors(enabled?: boolean): this;
   cors(options: CorsOptions): this;
   security(options: SecurityOptions): this;
+  /** Enables or disables the `SIGINT`/`SIGTERM` handlers that call `close()`. */
+  handleSignals(enabled?: boolean): this;
   listen(port: number, host?: string): Promise<number>;
   /** Stops the server and resolves with `{ drained, active }`. */
   close(timeoutMs?: number): Promise<CloseResult>;

@@ -101,6 +101,23 @@ pub struct JsTlsConfig {
 }
 
 /**
+ * Browser security headers configured by JavaScript.
+ *
+ * A missing value means the header is not sent; the JavaScript layer resolves
+ * the defaults before the options reach the native layer.
+ */
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct JsSecurityHeaders {
+    pub content_security_policy: Option<String>,
+    pub strict_transport_security: Option<String>,
+    pub frame_options: Option<String>,
+    pub referrer_policy: Option<String>,
+    pub x_content_type_options: Option<String>,
+    pub x_xss_protection: Option<String>,
+}
+
+/**
  * Security configuration options exposed to JavaScript.
  */
 #[napi(object)]
@@ -113,12 +130,36 @@ pub struct JsSecurityOptions {
     /// is present, the rate limit is applied to it instead of the IP address.
     pub rate_limit_key_by: Option<Vec<String>>,
     pub max_body_size_bytes: Option<u32>,
-    pub enable_security_headers: Option<bool>,
+    pub headers: Option<JsSecurityHeaders>,
     pub auth: Option<JsAuthConfig>,
     pub tls: Option<JsTlsConfig>,
     /// `['*']` trusts every proxy; otherwise the addresses and CIDR ranges that
     /// are allowed to describe the client with `X-Forwarded-For`.
     pub trust_proxy: Option<Vec<String>>,
+    /// Addresses and CIDR ranges explicitly allowed, or denied, by the server.
+    pub allow_ips: Option<Vec<String>>,
+    pub deny_ips: Option<Vec<String>>,
+    /// Adds `X-Forwarded-Host`, `X-Forwarded-Proto` and `Forwarded` to the proxy
+    /// requests. Default: true.
+    pub proxy_headers: Option<bool>,
+    /// Writes one line per response to stderr. Default: false.
+    pub access_log: Option<bool>,
+    /// Accepts or generates `X-Request-Id` and adds it to the response and the log.
+    pub request_id: Option<bool>,
+}
+
+/**
+ * Options of the static file handler resolved by JavaScript.
+ */
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct JsStaticOptions {
+    pub max_bytes: Option<u32>,
+    pub precompressed: Option<bool>,
+    pub compression_enabled: Option<bool>,
+    pub compression_threshold: Option<u32>,
+    pub compression_gzip: Option<bool>,
+    pub compression_brotli: Option<bool>,
 }
 
 /**
@@ -144,6 +185,23 @@ pub struct JsApiKey {
 }
 
 /**
+ * A static public key (PEM or JWK) accepted for verifying JSON Web Tokens.
+ */
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct JsJwtKey {
+    pub kid: Option<String>,
+    pub pem: Option<String>,
+    pub kty: Option<String>,
+    pub alg: Option<String>,
+    pub crv: Option<String>,
+    pub n: Option<String>,
+    pub e: Option<String>,
+    pub x: Option<String>,
+    pub y: Option<String>,
+}
+
+/**
  * Configuration of the authentication layer.
  */
 #[napi(object)]
@@ -153,6 +211,8 @@ pub struct JsAuthConfig {
     pub jwt_secret: Option<String>,
     pub jwt_issuer: Option<String>,
     pub jwt_audience: Option<String>,
+    pub jwt_algorithms: Option<Vec<String>>,
+    pub jwt_keys: Option<Vec<JsJwtKey>>,
     pub allow_anonymous: Option<bool>,
 }
 

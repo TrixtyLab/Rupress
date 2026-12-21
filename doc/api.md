@@ -41,7 +41,7 @@ const server = await serve({
 | `host`            | `string`            | `'127.0.0.1'` | The interface to listen on. IPv6 is supported (`'::1'`).             |
 | `cors`            | `boolean \| object` | `false`       | Enables CORS and answers the `OPTIONS` preflight.                    |
 | `static`          | `string \| object`  | —             | Directory (or `prefix → directory` map) of static files.             |
-| `staticOptions`   | `object`            | —             | Limits of the static handler (`maxBytes`, default 32 MiB).           |
+| `staticOptions`   | `object`            | —             | Delivery of the static handler (`maxBytes`, `precompressed`, `compression`; see below). |
 | `spa`             | `boolean \| string` | —             | Serves the entry point when no route matches.                        |
 | `cache`           | `object`            | —             | Cache policy of the static files.                                    |
 | `proxy`           | `object`            | —             | Routes delegated to another server (`prefix → URL` map, see below).  |
@@ -50,7 +50,8 @@ const server = await serve({
 | `after`           | `function`          | —             | Runs after the handler, with its result.                             |
 | `notFound`        | `function`          | —             | Runs when no route matches, before static/proxy/SPA.                 |
 | `rpc` / `actions` | `object`            | —             | RPC actions (`name → handler` map).                                  |
-| `_*`              | `function`          | —             | Any other key is a route.                                            |
+| `handleSignals`   | `boolean`           | `false`       | Installs `SIGINT`/`SIGTERM` handlers that call `close()`.            |
+| `_*`              | `function`          | —             | Any other key is a route (or a spread `group()` map).                |
 
 ```js
 await serve(3000, {
@@ -58,10 +59,21 @@ await serve(3000, {
   security: {
     rateLimit: { max: 100, windowSecs: 10, keyBy: "x-api-key" },
     maxBodySize: 10 * 1024 * 1024,
-    headers: true,
+    headers: {
+      contentSecurityPolicy: "default-src 'self'",
+      frameOptions: "DENY",
+    },
+    allowIps: ["127.0.0.1", "10.0.0.0/8"],
+    denyIps: "203.0.113.0/24",
+    proxyHeaders: true,
+    accessLog: true,
+    requestId: true,
     auth: {
       apiKeys: { "key-alice": { name: "alice", permissions: ["posts:write"] } },
-      jwt: { secret: process.env.JWT_SECRET },
+      jwt: {
+        algorithms: ["RS256"],
+        publicKeys: readFileSync("./public.pem", "utf8"),
+      },
       allowAnonymous: false,
     },
     tls: { ca: readFileSync("./ca.pem", "utf8") },
@@ -73,8 +85,13 @@ await serve(3000, {
 | ----------------- | ------------------- | ------------------ | -------------------------------------------------------------------- |
 | `rateLimit`       | `boolean \| object` | enabled            | `false` disables it; `{ max, windowSecs, keyBy }` tunes it.          |
 | `maxBodySize`     | `number`            | `10485760` (10 MB) | Maximum size of the request body.                                    |
-| `headers`         | `boolean`           | `true`             | Adds the browser security headers.                                   |
-| `auth`            | `object`            | —                  | The authentication layer. See [Authentication](./authentication.md). |
+| `headers`         | `boolean \| object` | `true`             | Browser security headers: `true` keeps the defaults, `false` disables all, an object overrides supplied keys (a string sets the value, `false` omits the header). |
+| `allowIps`        | `string \| string[]` | —                 | IP addresses and CIDR ranges allowed to access the server.           |
+| `denyIps`         | `string \| string[]` | —                 | IP addresses and CIDR ranges rejected with `403`; deny wins over allow. |
+| `proxyHeaders`    | `boolean`           | `true`             | Adds `X-Forwarded-Host`, `X-Forwarded-Proto` and `Forwarded` when proxying and strips incoming forwarding headers. |
+| `accessLog`       | `boolean`           | `false`            | Writes one `METHOD PATH STATUS DURATIONms` line per response to `stderr`. |
+| `requestId`       | `boolean`           | `false`            | Sanitizes or generates `X-Request-Id`, echoes it and logs it.        |
+| `auth`            | `object`            | —                  | The authentication layer (API keys, JWT, anonymous access). See [Authentication](./authentication.md). |
 | `tls`             | `object`            | —                  | The TLS options of the proxy (`ca`, `insecure`, `roots`).            |
 | `trustProxy`      | `boolean \| string \| string[]` | `false` | Proxies allowed to set the client address with `X-Forwarded-For`.    |
 
@@ -99,7 +116,7 @@ A preflight is only answered when the request is `OPTIONS`, carries an `Origin` 
 `Access-Control-Request-Method` header. A bare `OPTIONS` still reaches the routes. The preflight
 runs before the authentication check, after the rate limit.
 
-### The static limit
+### Static files: limits and delivery
 
 Static files are buffered in memory, so the handler rejects the files above a limit. The default is
 32 MiB; `staticOptions.maxBytes` changes it (the `security.maxBodySize` limit only applies to the
@@ -109,6 +126,35 @@ request body):
 await serve(3000, {
   static: "./dist",
   staticOptions: { maxBytes: 8 * 1024 * 1024 },
+});
+```
+
+`staticOptions` also controls how the static files are encoded:
+
+| Option                 | Type                | Default | Description |
+| ---------------------- | ------------------- | ------- | ----------- |
+| `maxBytes`             | `number`            | 32 MiB  | Maximum size of a served file. |
+| `precompressed`        | `boolean`           | `true`  | Serves a sibling `.br` or `.gz` file when the client accepts that encoding. |
+| `compression`          | `false \| object`   | `false` | Compresses static files on the fly: `{ threshold, gzip, brotli }`. |
+
+- **Precompressed siblings** (enabled by default): for `app.js`, `app.js.br` and `app.js.gz` are
+  valid representations. The server picks the accepted one with the highest `q` value (`br` wins
+  ties), sets `Content-Encoding` and `Vary: Accept-Encoding`, and uses an encoding-specific ETag
+  (`"<size>-<mtime>-br"` or `-gzip`). Validators, `Range`/`If-Range` and the size limit apply to
+  the chosen representation. Set `precompressed: false` to serve only the identity file.
+- **Dynamic compression** (`compression: { threshold?, gzip?, brotli? }`, or `{}`): disabled by
+  default. `threshold` is the minimum file size in bytes (default `1024`), and `gzip`/`brotli`
+  default to `true`. It respects `Accept-Encoding`, adds `Content-Encoding` and
+  `Vary: Accept-Encoding` and uses an encoding-specific ETag. A precompressed sibling always
+  wins over recompressing the identity file; `Range` requests are never compressed dynamically.
+
+```js
+await serve(3000, {
+  static: "./dist",
+  staticOptions: {
+    precompressed: true,
+    compression: { threshold: 2048, brotli: true, gzip: true },
+  },
 });
 ```
 
@@ -129,8 +175,11 @@ await serve(3000, {
 ```
 
 The rewrite replaces the matched prefix and keeps the rest of the path and the query string. The
-proxy adds (and replaces) `X-Forwarded-For` with the client address and buffers the upstream
-response with a 32 MiB cap, a 5 s connect timeout and a 30 s read timeout.
+proxy strips incoming forwarding headers and rebuilds them: `X-Forwarded-For` with the resolved
+client address, and (with `security.proxyHeaders`, enabled by default) `X-Forwarded-Host`,
+`X-Forwarded-Proto` and `Forwarded` from the original host and protocol. When the upstream fails,
+the answer is `502` with the standard JSON envelope. The upstream response is buffered with a
+32 MiB cap, a 5 s connect timeout and a 30 s read timeout.
 
 ### The hooks
 
@@ -178,7 +227,46 @@ await serve(3000, {
 });
 ```
 
-A `before` hook that returns a value answers the request without running the handler.
+A `before` hook that returns a value answers the request without running the handler. Hooks can
+also be arrays; they run in declaration order.
+
+### Route groups
+
+`group(prefix, options, routes)` (or its shorthand `group(prefix, routes)`) builds a route map
+with a common prefix, shared `auth` and shared hooks. The returned object is meant to be spread
+into the schema:
+
+```js
+import { serve, group } from "@trixtylab/rupress";
+
+await serve(3000, {
+  ...group("/api", { auth: { permissions: ["api"] } }, {
+    "/health": () => ({ ok: true }),          // GET /api/health
+    "POST /users": { handler: ({ body }) => body, fields: { name: { type: "string", required: true } } },
+    "/items": {                                 // shared fields/query/params/auth/hooks + verbs
+      fields: { title: { type: "string", required: true } },
+      GET: () => [],
+      POST: ({ body }) => body,
+    },
+    "RPC /sum": ({ a, b }) => ({ sum: Number(a) + Number(b) }),
+  }),
+});
+```
+
+- The prefix must start with `/`. Method-prefixed routes (`GET /x`), path routes (`/x` shorthand
+  for `GET`), path objects with several verbs and `RPC /x` routes are accepted.
+- Group `auth` supports `permissions`, `anyOf` and `public`:
+  - `permissions` are merged with the route ones (the identity must have all of them).
+  - Every `anyOf` declared by a group or by the route is an **additional** constraint: the
+    identity must satisfy at least one permission of each `anyOf`.
+  - A route `public` overrides the group `public`; otherwise the group value applies.
+- Hooks run global → outer group → inner group → route on the way in, and in reverse order on
+  the way back. A group `before` hook that returns a value short-circuits the later hooks and
+  the handler.
+- Nested groups are created by spreading an inner `group()` inside the routes of an outer one.
+- The reserved schema options (`port`, `host`, `security`, `staticOptions`, `handleSignals`…)
+  cannot be declared inside a group, unknown group options are rejected, and an invalid prefix
+  or route fails immediately when `group()` is called.
 
 ### Validations at startup
 
@@ -212,14 +300,16 @@ app.patch("/path", handler);
 app.head("/path", handler);
 app.options("/path", handler);
 app.all("/path", handler); // every verb
+app.group("/api", { auth: { permissions: ["api"] } }, { "/users": () => users });
 
 app.static("/assets", "./public"); // validates the directory at registration
-app.staticOptions({ maxBytes: 8 * 1024 * 1024 });
+app.staticOptions({ maxBytes: 8 * 1024 * 1024, precompressed: true });
 app.spa(); // or spa("./dist/index.html")
 app.cache({ maxAge: 3600, immutableMaxAge: 31536000 });
 app.proxy({ "/api": { target: "http://localhost:8080", rewrite: "/v1" } });
 app.cors(true); // or cors({ origins: ["https://app.example.com"], credentials: true })
 app.security({ rateLimit: { max: 50, windowSecs: 60 } });
+app.handleSignals(); // optional: SIGINT/SIGTERM call close()
 
 app.before((ctx) => {
   ctx.headers["x-start"] = String(Date.now());
@@ -230,11 +320,12 @@ app.notFound(() => ({ status: 404, body: { error: "Not found" } }));
 const port = await app.listen(3000, "127.0.0.1");
 ```
 
-Every registration method returns `this` so they can be chained:
+Every registration method (including `group`) returns `this` so they can be chained:
 
 ```js
 app
   .get("/health", () => ({ ok: true }))
+  .group("/api", { auth: { permissions: ["api"] } }, { "/users": () => [] })
   .post("/users", ({ body }) => ({ created: body }));
 ```
 
@@ -248,6 +339,22 @@ const result = await app.close(5000);
 ```
 
 The instance returned by `serve()` exposes the same `close()` method.
+
+### Signals
+
+Signal handling is **opt-in** and disabled by default:
+
+```js
+const app = new App({ handleSignals: true }); // or new App(true)
+// or later:
+app.handleSignals();      // enables SIGINT/SIGTERM
+app.handleSignals(false); // removes the listeners
+```
+
+The same is available in `serve()` with `handleSignals: true`. When enabled, `SIGINT` and
+`SIGTERM` call the same idempotent `close()` and the listeners are removed as soon as a signal
+arrives or `close()` is called manually. The handler does not call `process.exit()`; the process
+exits when its event loop drains.
 
 ### Validation and permissions in the imperative API
 
@@ -360,6 +467,7 @@ import {
   // Server
   serve,
   App,
+  group,
   // Statuses
   HttpStatus,
   HTTP_STATUS_CODES,

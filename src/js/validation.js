@@ -55,7 +55,9 @@ const FIELD_OPTIONS = new Set([
   'patternFlags',
   'enum',
   'minItems',
-  'maxItems'
+  'maxItems',
+  'items',
+  'uniqueItems'
 ]);
 
 /**
@@ -117,13 +119,51 @@ function validateFieldSpec(path, spec) {
     );
   }
 
-  if (
-    spec.status !== undefined &&
+  if (spec.status !== undefined &&
     (!Number.isInteger(spec.status) || spec.status < 400 || spec.status > 599)
   ) {
     throw new TypeError(
       `The "status" option of the field "${path}" must be an integer between 400 and 599.`
     );
+  }
+
+  const typeName = spec.type || spec.format;
+
+  if (spec.items !== undefined) {
+    if (typeName !== 'array') {
+      throw new TypeError(
+        `The "items" option of the field "${path}" requires the "array" type.`
+      );
+    }
+
+    if (!spec.items || typeof spec.items !== 'object' || Array.isArray(spec.items)) {
+      throw new TypeError(
+        `The "items" option of the field "${path}" must be a field definition object.`
+      );
+    }
+
+    for (const key of Object.keys(spec.items)) {
+      if (!FIELD_OPTIONS.has(key)) {
+        throw new TypeError(
+          `Unknown option "${key}" for the items of the field "${path}".`
+        );
+      }
+    }
+
+    validateFieldSpec(`${path}.items`, spec.items);
+  }
+
+  if (spec.uniqueItems !== undefined) {
+    if (typeName !== 'array') {
+      throw new TypeError(
+        `The "uniqueItems" option of the field "${path}" requires the "array" type.`
+      );
+    }
+    if (typeof spec.uniqueItems !== 'boolean') {
+      throw new TypeError(
+        `The "uniqueItems" option of the field "${path}" must be a boolean.`
+      );
+    }
   }
 }
 
@@ -140,7 +180,8 @@ const DEFAULT_MESSAGES = {
   maxLength: 'Field {} must have at most {maxLength} characters',
   pattern: 'Field {} does not match the expected format',
   minItems: 'Field {} must have at least {minItems} items',
-  maxItems: 'Field {} must have at most {maxItems} items'
+  maxItems: 'Field {} must have at most {maxItems} items',
+  uniqueItems: 'Field {} must not contain duplicate items'
 };
 
 /**
@@ -436,9 +477,169 @@ function combinedValidationError(errors, defaultStatus) {
 }
 
 /**
+ * Checks whether two validated values are deeply equal.
+ *
+ * It is used by `uniqueItems`, where objects and arrays may be repeated too.
+ */
+function valuesEqual(left, right) {
+  if (Object.is(left, right)) {
+    return true;
+  }
+
+  if (Array.isArray(left) && Array.isArray(right)) {
+    return left.length === right.length &&
+      left.every((value, index) => valuesEqual(value, right[index]));
+  }
+
+  if (
+    left !== null &&
+    right !== null &&
+    typeof left === 'object' &&
+    typeof right === 'object' &&
+    !Array.isArray(left) &&
+    !Array.isArray(right)
+  ) {
+    const leftKeys = Object.keys(left);
+    const rightKeys = Object.keys(right);
+
+    if (leftKeys.length !== rightKeys.length) {
+      return false;
+    }
+
+    return leftKeys.every(
+      (key) => Object.hasOwn(right, key) && valuesEqual(left[key], right[key])
+    );
+  }
+
+  return false;
+}
+
+/**
+ * Checks that an array does not contain duplicated items.
+ */
+function hasDuplicates(items) {
+  for (let index = 0; index < items.length; index += 1) {
+    for (let other = index + 1; other < items.length; other += 1) {
+      if (valuesEqual(items[index], items[other])) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Validates the type, the enum and the constraints of an already present value.
+ *
+ * Arrays are validated recursively against their `items` definition, so the
+ * errors of an element carry its index in the field path (`tags.0`).
+ */
+function validateValue(spec, value, fieldPath, defaultStatus, errors = null) {
+  const type = spec.type || spec.format;
+
+  if (type) {
+    const check = Object.hasOwn(TYPE_CHECKS, type) ? TYPE_CHECKS[type] : undefined;
+
+    if (!check) {
+      throw new TypeError(
+        `Unknown type "${type}" for the field "${fieldPath}". Available types: ${Object.keys(TYPE_CHECKS).join(', ')}.`
+      );
+    }
+
+    if (!check(value)) {
+      throw validationError(spec, 'type', { field: fieldPath, type }, {
+        expected: type,
+        received: describeType(value)
+      }, defaultStatus);
+    }
+  }
+
+  if (spec.enum !== undefined) {
+    if (!Array.isArray(spec.enum)) {
+      throw new TypeError(`The "enum" option of the field "${fieldPath}" must be an array.`);
+    }
+    if (!spec.enum.includes(value)) {
+      throw validationError(spec, 'enum', { field: fieldPath, allowed: spec.enum.join(', ') }, {
+        expected: spec.enum,
+        received: value
+      }, defaultStatus);
+    }
+  }
+
+  checkConstraints(spec, value, fieldPath, defaultStatus);
+
+  if (!Array.isArray(value)) {
+    return value;
+  }
+
+  let result = value;
+
+  if (spec.items !== undefined) {
+    const converted = new Array(value.length);
+
+    for (let index = 0; index < value.length; index += 1) {
+      const itemPath = `${fieldPath}.${index}`;
+      const itemSpec = spec.items;
+
+      try {
+        let item = value[index];
+        const itemType = itemSpec.type || itemSpec.format;
+        const missing = item === undefined || item === null || item === '';
+
+        if (missing) {
+          if (itemSpec.default !== undefined) {
+            item = cloneValue(itemSpec.default);
+          } else if (itemSpec.required) {
+            throw validationError(itemSpec, 'required', { field: itemPath }, {}, defaultStatus);
+          } else {
+            converted[index] = item;
+            continue;
+          }
+        } else {
+          item = coerce(item, itemType);
+        }
+
+        converted[index] = validateValue(itemSpec, item, itemPath, defaultStatus, errors);
+      } catch (error) {
+        if (errors !== null && error instanceof HttpError) {
+          errors.push(error);
+          converted[index] = value[index];
+          continue;
+        }
+
+        throw error;
+      }
+    }
+
+    result = converted;
+  }
+
+  if (spec.uniqueItems === true) {
+    if (hasDuplicates(result)) {
+      const error = validationError(
+        spec,
+        'uniqueItems',
+        { field: fieldPath },
+        {},
+        defaultStatus
+      );
+
+      if (errors !== null) {
+        errors.push(error);
+      } else {
+        throw error;
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
  * Validates a single field, writing the converted value into the target.
  */
-function validateField(target, path, spec, flat, defaultStatus) {
+function validateField(target, path, spec, flat, defaultStatus, errors = null) {
   const type = spec.type || spec.format;
   let value = readValue(target, path, flat);
 
@@ -459,36 +660,7 @@ function validateField(target, path, spec, flat, defaultStatus) {
     value = coerce(value, type);
   }
 
-  if (type) {
-    const check = Object.hasOwn(TYPE_CHECKS, type) ? TYPE_CHECKS[type] : undefined;
-
-    if (!check) {
-      throw new TypeError(
-        `Unknown type "${type}" for the field "${path}". Available types: ${Object.keys(TYPE_CHECKS).join(', ')}.`
-      );
-    }
-
-    if (!check(value)) {
-      throw validationError(spec, 'type', { field: path, type }, {
-        expected: type,
-        received: describeType(value)
-      }, defaultStatus);
-    }
-  }
-
-  if (spec.enum !== undefined) {
-    if (!Array.isArray(spec.enum)) {
-      throw new TypeError(`The "enum" option of the field "${path}" must be an array.`);
-    }
-    if (!spec.enum.includes(value)) {
-      throw validationError(spec, 'enum', { field: path, allowed: spec.enum.join(', ') }, {
-        expected: spec.enum,
-        received: value
-      }, defaultStatus);
-    }
-  }
-
-  checkConstraints(spec, value, path, defaultStatus);
+  value = validateValue(spec, value, path, defaultStatus, errors);
 
   // The coerced value is stored in the returned copy, so the handler receives
   // typed values without the request itself being mutated.
@@ -525,7 +697,7 @@ function validateSource(schema, source, flat, defaultStatus, errors = null) {
 
   for (const { path, spec } of fields) {
     try {
-      validateField(target, path, spec, flat, defaultStatus);
+      validateField(target, path, spec, flat, defaultStatus, errors);
     } catch (error) {
       if (errors !== null && error instanceof HttpError) {
         errors.push(error);

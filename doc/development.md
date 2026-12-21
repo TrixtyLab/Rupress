@@ -79,7 +79,7 @@ pnpm test:protocol        # one suite
 The runner (`test/run.js`) executes every suite and summarizes the result:
 
 ```
-Suites: 10/10 passed
+Suites: 11/11 passed
 Tests:  <n> passed, 0 failed
 ```
 
@@ -97,6 +97,7 @@ The runner prints the exact number of tests; it grows as the suite is extended.
 | `test/frontend.test.js`      | The SPA fallback, the cache policy, the dotfile blocking, the 32 MB static limit, the proxy to a dev server and the WebSocket tunnel.                                                                                             |
 | `test/features.test.js`      | The extensions: `ETag`/`304`/`Last-Modified`, `Range`/`206`/`416`, the nested `index.html`, `.well-known`, the configurable static limit, the proxy rewrites and timeouts, `X-Forwarded-For`, the configurable CORS, the public routes, the per-route hooks, the URL-encoded forms, `pathname`/`queryAll`, the `App` parity and `close()`, `patternFlags`, `collectErrors`, the non-mutating validation and `trustProxy`. |
 | `test/security.test.js`      | The API keys, the route permissions, the rate limit per key and the HTTPS proxy.                                                                                                                                                  |
+| `test/advanced.test.js`      | The newer features: array `items`/`uniqueItems` and non-mutating validation, IP allow/deny rules with `trustProxy`, configurable security headers, proxy forwarding headers, precompressed files and dynamic static compression, opt-in signal handling, asymmetric JWT (`RS256`/`ES256`, allowlist, `publicKeys`/`jwks`, `jwksUri` rejection), access logs, request IDs and route groups. |
 
 Every suite starts real servers on **ephemeral ports** and uses `fetch` and `node:http` as
 clients, so they verify the observable behaviour and not the internal implementation.

@@ -84,7 +84,11 @@ them still gets `403`.
 
 ## JSON Web Tokens
 
-Tokens are verified with the **HS256** algorithm (symmetric):
+Three algorithms are supported: the symmetric **HS256** and the asymmetric **RS256** and
+**ES256**. The server only verifies tokens; signing belongs to your identity provider or login
+service.
+
+### HS256 (shared secret)
 
 ```js
 await serve(3000, {
@@ -100,17 +104,76 @@ await serve(3000, {
 });
 ```
 
-```bash
-curl http://127.0.0.1:3000/profile -H 'authorization: Bearer <token>'
+### RS256 and ES256 (public keys)
+
+Asymmetric tokens are verified against **static** public keys configured in `publicKeys` or
+`jwks`. The keys can be PEM (`SPKI` or `PKCS#1` RSA) or JWK (`RSA` or `EC` P-256):
+
+```js
+await serve(3000, {
+  security: {
+    auth: {
+      jwt: {
+        algorithms: ["RS256"],
+        publicKeys: [
+          { kid: "2026-01", pem: readFileSync("./keys/rsa-public.pem", "utf8") },
+          {
+            kty: "EC",
+            crv: "P-256",
+            kid: "ec-1",
+            x: "...",
+            y: "..."
+          }
+        ],
+        issuer: "https://auth.example.com",
+        audience: "@trixtylab/rupress",
+      },
+    },
+  },
+});
 ```
+
+| Option | Type | Description |
+| --- | --- | --- |
+| `secret` | `string` | Shared secret for `HS256`. |
+| `algorithms` | `string \| string[]` | Allowlist of accepted algorithms (`HS256`, `RS256`, `ES256`). Any other value fails the startup. |
+| `publicKeys` | `string \| object \| array` | Static public keys. A string is a PEM; an object is either `{ pem, kid?, alg? }` or a JWK; an array mixes both. |
+| `jwks` | `object \| array` | Static JSON Web Key Set: either `{ keys: [ ... ] }` or an array of JWKs with the same shape as `publicKeys`. |
+| `issuer` / `audience` | `string` | Expected `iss` / `aud` claims; checked when configured. |
+| `jwksUri` | — | **Not supported**: setting it fails the startup with a `TypeError`. |
+
+**Key formats**
+
+- **PEM**: `PUBLIC KEY` (SPKI, RSA or P-256) or `RSA PUBLIC KEY` (PKCS#1). Private keys and
+  other labels are rejected.
+- **RSA JWK**: `{ kty: "RSA", n, e, kid?, alg? }`. Only `RS256` is supported.
+- **EC JWK**: `{ kty: "EC", crv: "P-256", x, y, kid?, alg? }`. Only `ES256` is supported.
+- An optional `kid` matches the `kid` header of the token: when the token carries one, only keys
+  with the same `kid` are tried; tokens without `kid` may use any compatible key.
+- An optional `alg` restricts the key to `RS256` or `ES256`. Declaring an algorithm that does not
+  match the key type fails the startup.
+
+**Algorithm allowlist**
+
+- When `algorithms` is omitted it defaults to `["HS256"]` if only a `secret` is configured, and
+  to the algorithms of the supplied public keys (`RSA` → `RS256`, `EC P-256` → `ES256`) when keys
+  are configured. With both, all of them are inferred.
+- A token whose `alg` header is not in the allowlist is rejected: the token can never choose its
+  own verification method, and `alg: "none"` is never accepted.
+- The key must also be compatible with the algorithm (an RSA key only verifies `RS256`, an EC
+  P-256 key only `ES256`). A mismatch is rejected.
 
 The `Bearer` scheme is case insensitive, as the RFC requires (`bearer`, `Bearer` and `BEARER`
 are equivalent). A request without the scheme is treated as a raw token.
 
+```bash
+curl http://127.0.0.1:3000/profile -H 'authorization: Bearer <token>'
+```
+
 The token is validated completely:
 
-- The signature is compared in constant time.
-- The `alg` header must be `HS256`: a token can never choose its own verification method.
+- The signature is verified in constant time (`HS256`) or with `ring` (`RS256`/`ES256`).
+- The `alg` header must be in the allowlist described above.
 - The `exp` (expiration) and `nbf` (not before) claims are honoured.
 - The `iss` and `aud` claims are checked when they are configured.
 
@@ -151,6 +214,10 @@ A route declares the permissions it requires:
 | ------------- | ------------------------------------------------ |
 | `permissions` | The identity must have **all** of them.          |
 | `anyOf`       | The identity must have **at least one** of them. |
+
+Route groups merge this configuration: `permissions` are combined (all of them are required),
+each `anyOf` declared by a group or by the route is an additional constraint, and a route's
+`public` overrides the group's `public`. See [Route groups](./api.md#route-groups).
 
 When the identity does not satisfy the requirements, the server answers `403 Forbidden`:
 
@@ -228,12 +295,25 @@ app.post("/users", ({ body, user }) => ({ created: body, by: user.name }), {
 });
 ```
 
+Groups work the same way and register their routes immediately:
+
+```js
+app.group(
+  "/api",
+  { auth: { permissions: ["api"], anyOf: ["read", "write"] } },
+  {
+    "/profile": ({ user }) => user,
+  }
+);
+```
+
 ---
 
 ## Notes
 
-- The API keys and the JWT secret live in the configuration of the process: rotate them with
-  the usual secret management of your platform.
+- The API keys and the JWT signing material live in the configuration of the process: rotate them
+  with the usual secret management of your platform. Asymmetric public keys are static; there is
+  no remote JWKS (`jwksUri` is rejected) and no automatic rotation.
 - The API keys are hashed at startup, so adding thousands of them does not slow the lookup.
   The JWT secret is compared in constant time.
 - There is no session or cookie support: the layer is designed for APIs and machine to machine

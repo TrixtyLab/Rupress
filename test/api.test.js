@@ -13,7 +13,7 @@ suite.section('The public exports');
 const api = await import('../dist/index.js');
 
 const EXPORTS = [
-  'serve', 'App',
+  'serve', 'App', 'group',
   'HttpStatus', 'HTTP_STATUS_CODES', 'HTTP_STATUS_CATEGORIES', 'statusCategory', 'statusText',
   'HttpResponse', 'HttpInfo', 'HttpSuccess', 'HttpRedirect', 'HttpError', 'HttpClientError', 'HttpServerError',
   'info', 'ok', 'created', 'accepted', 'noContent', 'success', 'redirect', 'error', 'clientError', 'serverError',
@@ -86,8 +86,8 @@ await suite.test('Every class extends HttpResponse', () => {
 suite.section('The App class');
 
 const METHODS = [
-  'get', 'post', 'put', 'delete', 'patch', 'head', 'options', 'all',
-  'static', 'cors', 'security', 'listen'
+  'get', 'post', 'put', 'delete', 'patch', 'head', 'options', 'all', 'group',
+  'static', 'cors', 'security', 'handleSignals', 'listen'
 ];
 
 const app = new api.App();
@@ -102,6 +102,10 @@ await suite.test('The registration methods return the instance', () => {
   const instance = new api.App();
   const returned = instance.get('/x', () => ({})).post('/y', () => ({}));
   suite.assert(returned === instance, 'The methods do not return the instance');
+  suite.assert(
+    instance.group('/g', { '/z': () => ({}) }) === instance,
+    'group does not return the instance'
+  );
 });
 
 suite.section('The status registry');
@@ -221,7 +225,9 @@ const declarations = fs.readFileSync(path.join(root, 'dist', 'index.d.ts'), 'utf
 for (const declaration of [
   'RequestContext', 'ServerSchema', 'ServerInstance', 'SecurityOptions', 'AuthOptions',
   'TlsOptions', 'FieldsSchema', 'FieldOptions', 'RouteAuth', 'AuthUser', 'CacheOptions',
-  'ProxyRoutes', 'HttpStatusMeta'
+  'ProxyRoutes', 'HttpStatusMeta', 'JwtOptions', 'JwtPublicKey', 'JwtJwk', 'JwtKey',
+  'SecurityHeadersOptions', 'StaticOptions', 'StaticCompressionOptions', 'GroupOptions',
+  'GroupRoutes'
 ]) {
   await suite.test(`The type "${declaration}" is declared`, () => {
     suite.assert(declarations.includes(declaration), `The type "${declaration}" is missing`);

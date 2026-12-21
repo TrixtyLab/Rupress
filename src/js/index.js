@@ -584,7 +584,8 @@ const RESERVED_SCHEMA_KEYS = new Set([
   'cache',
   'proxy',
   'cors',
-  'security'
+  'security',
+  'handleSignals'
 ]);
 
 /**
@@ -658,24 +659,47 @@ function extractValidation(definition) {
 }
 
 /**
+ * Normalizes a hook option into an array of functions.
+ *
+ * @param {Function|Function[]|undefined} value Hook or hooks.
+ * @param {string} key Key of the declaration.
+ * @param {string} name Name of the hook.
+ * @returns {Function[]|undefined} The normalized hooks.
+ */
+function normalizeHookList(value, key, name) {
+  if (value === undefined) {
+    return undefined;
+  }
+
+  const hooks = Array.isArray(value) ? value : [value];
+
+  for (const hook of hooks) {
+    if (typeof hook !== 'function') {
+      throw new TypeError(
+        `Invalid route "${key}": the "${name}" hook must be a function or an array of functions.`
+      );
+    }
+  }
+
+  return hooks;
+}
+
+/**
  * Extracts the hooks of a route definition.
  *
  * @param {string} key Key of the declaration.
  * @param {object} definition Route definition.
- * @returns {{ before?: Function, after?: Function }} The hooks.
+ * @returns {{ before?: Function[], after?: Function[] }} The hooks.
  */
 function extractRouteHooks(key, definition) {
   if (!definition || typeof definition !== 'object') {
     return {};
   }
 
-  for (const name of ['before', 'after']) {
-    if (definition[name] !== undefined && typeof definition[name] !== 'function') {
-      throw new TypeError(`Invalid route "${key}": the "${name}" hook must be a function.`);
-    }
-  }
-
-  return { before: definition.before, after: definition.after };
+  return {
+    before: normalizeHookList(definition.before, key, 'before'),
+    after: normalizeHookList(definition.after, key, 'after')
+  };
 }
 
 /**
@@ -802,6 +826,111 @@ function validateRoute(key, verb, path) {
 }
 
 /**
+ * Default browser security headers.
+ */
+const DEFAULT_SECURITY_HEADERS = {
+  contentSecurityPolicy: undefined,
+  strictTransportSecurity: undefined,
+  frameOptions: 'SAMEORIGIN',
+  referrerPolicy: 'strict-origin-when-cross-origin',
+  xContentTypeOptions: 'nosniff',
+  xXssProtection: '0'
+};
+
+const SECURITY_HEADER_KEYS = Object.keys(DEFAULT_SECURITY_HEADERS);
+
+/**
+ * Translates the `security.headers` option into the resolved native shape.
+ *
+ * @param {boolean|object|undefined} headers Public option.
+ * @returns {object} Every header resolved (absent headers are `undefined`).
+ */
+function translateSecurityHeaders(headers) {
+  if (headers === undefined || headers === true) {
+    return { ...DEFAULT_SECURITY_HEADERS };
+  }
+
+  if (headers === false) {
+    const disabled = {};
+    for (const name of SECURITY_HEADER_KEYS) {
+      disabled[name] = undefined;
+    }
+    return disabled;
+  }
+
+  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) {
+    throw new TypeError(
+      'Invalid "security.headers": expected a boolean or an object of header values.'
+    );
+  }
+
+  const resolved = { ...DEFAULT_SECURITY_HEADERS };
+
+  for (const [name, value] of Object.entries(headers)) {
+    if (!Object.hasOwn(DEFAULT_SECURITY_HEADERS, name)) {
+      throw new TypeError(
+        `Invalid "security.headers": unknown option "${name}". ` +
+          `Allowed options: ${SECURITY_HEADER_KEYS.join(', ')}.`
+      );
+    }
+
+    if (value === false) {
+      resolved[name] = undefined;
+    } else if (typeof value === 'string') {
+      resolved[name] = value;
+    } else if (value !== undefined) {
+      throw new TypeError(
+        `Invalid "security.headers.${name}": expected a string or false.`
+      );
+    }
+  }
+
+  return resolved;
+}
+
+/**
+ * Validates a boolean security option and resolves its default.
+ */
+function translateSecurityBoolean(value, name, defaultValue) {
+  if (value === undefined) {
+    return defaultValue;
+  }
+
+  if (typeof value !== 'boolean') {
+    throw new TypeError(`Invalid "security.${name}": expected a boolean.`);
+  }
+
+  return value;
+}
+
+/**
+ * Validates the `allowIps` / `denyIps` options.
+ *
+ * @param {string|string[]|undefined} value Public option.
+ * @param {string} name Name of the option.
+ * @returns {string[]|undefined} The list of rules.
+ */
+function translateIpRules(value, name) {
+  if (value === undefined) {
+    return undefined;
+  }
+
+  const entries = Array.isArray(value) ? value : [value];
+  const rules = [];
+
+  for (const entry of entries) {
+    if (typeof entry !== 'string') {
+      throw new TypeError(
+        `Invalid "security.${name}": expected an IP address/CIDR string or an array of them.`
+      );
+    }
+    rules.push(entry);
+  }
+
+  return rules;
+}
+
+/**
  * Translates the public security options into the shape expected by the native layer.
  *
  * @param {object} security Public security options.
@@ -828,11 +957,343 @@ function translateSecurityOptions(security) {
     rateLimitWindowSecs: isRateLimitObject ? rateLimit.windowSecs : undefined,
     rateLimitKeyBy: isRateLimitObject ? toArray(rateLimit.keyBy) : undefined,
     maxBodySizeBytes: security.maxBodySize,
-    enableSecurityHeaders: security.headers !== false,
+    headers: translateSecurityHeaders(security.headers),
+    allowIps: translateIpRules(security.allowIps, 'allowIps'),
+    denyIps: translateIpRules(security.denyIps, 'denyIps'),
+    proxyHeaders: translateSecurityBoolean(security.proxyHeaders, 'proxyHeaders', true),
+    accessLog: translateSecurityBoolean(security.accessLog, 'accessLog', false),
+    requestId: translateSecurityBoolean(security.requestId, 'requestId', false),
     auth: translateAuthOptions(security.auth),
     tls: translateTlsOptions(security.tls),
     trustProxy: translateTrustProxy(security.trustProxy)
   };
+}
+
+/**
+ * Joins the prefix of a route group and the path of a route.
+ *
+ * @param {string} prefix Prefix of the group.
+ * @param {string} routePath Path of the route.
+ * @returns {string} The joined path.
+ */
+function joinGroupPath(prefix, routePath) {
+  const base = prefix === '/' ? '' : prefix.replace(/\/+$/, '');
+  const suffix = routePath.startsWith('/') ? routePath : `/${routePath}`;
+  return base + suffix || '/';
+}
+
+/**
+ * Validates and normalizes the options of a route group.
+ */
+function normalizeGroupOptions(options) {
+  if (options === undefined || options === null) {
+    return {};
+  }
+
+  if (typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('Invalid route group options: expected an object.');
+  }
+
+  const allowed = new Set(['before', 'after', 'auth']);
+
+  for (const name of Object.keys(options)) {
+    if (!allowed.has(name)) {
+      throw new TypeError(
+        `Invalid route group option "${name}". Allowed options: before, after, auth.`
+      );
+    }
+  }
+
+  const normalized = {};
+
+  if (options.before !== undefined) {
+    normalized.before = normalizeHookList(options.before, 'route group', 'before');
+  }
+  if (options.after !== undefined) {
+    normalized.after = normalizeHookList(options.after, 'route group', 'after');
+  }
+  if (options.auth !== undefined) {
+    if (!options.auth || typeof options.auth !== 'object' || Array.isArray(options.auth)) {
+      throw new TypeError('Invalid route group "auth": expected an object.');
+    }
+    normalized.auth = options.auth;
+  }
+
+  return normalized;
+}
+
+/**
+ * Merges the auth and hooks of a route group into a route definition.
+ */
+function mergeGroupDefinition(definition, groupOptions, key) {
+  const merged = { ...definition };
+  const existingGroups = Array.isArray(definition[ANY_OF_GROUPS])
+    ? definition[ANY_OF_GROUPS].map((group) => [...group])
+    : [];
+  const routeAuth =
+    definition.auth && typeof definition.auth === 'object' && !Array.isArray(definition.auth)
+      ? definition.auth
+      : {};
+  const groupAuth =
+    groupOptions.auth && typeof groupOptions.auth === 'object' ? groupOptions.auth : {};
+  const auth = { ...routeAuth };
+
+  const groupPermissions = toArray(groupAuth.permissions) || [];
+  const routePermissions = toArray(routeAuth.permissions) || [];
+  const permissions = [];
+
+  for (const permission of [...groupPermissions, ...routePermissions]) {
+    if (!permissions.includes(permission)) {
+      permissions.push(permission);
+    }
+  }
+
+  if (permissions.length > 0) {
+    auth.permissions = permissions;
+  }
+
+  if (routeAuth.public !== undefined) {
+    auth.public = routeAuth.public;
+  } else if (groupAuth.public !== undefined) {
+    auth.public = groupAuth.public;
+  }
+
+  if (Object.keys(auth).length > 0) {
+    merged.auth = auth;
+  } else {
+    delete merged.auth;
+  }
+
+  const groups = [...existingGroups];
+
+  if (groupAuth.anyOf !== undefined) {
+    const anyOf = toArray(groupAuth.anyOf);
+    if (anyOf && anyOf.length > 0) {
+      groups.push(anyOf);
+    }
+  }
+
+  if (groups.length > 0) {
+    merged[ANY_OF_GROUPS] = groups;
+  }
+
+  const routeBefore = normalizeHookList(definition.before, key, 'before') || [];
+  const routeAfter = normalizeHookList(definition.after, key, 'after') || [];
+  const before = [...(groupOptions.before || []), ...routeBefore];
+  const after = [...routeAfter, ...(groupOptions.after || [])];
+
+  if (before.length > 0) {
+    merged.before = before;
+  }
+  if (after.length > 0) {
+    merged.after = after;
+  }
+
+  return merged;
+}
+
+/**
+ * Groups routes under a common prefix with shared auth and hooks.
+ *
+ * The returned route map is meant to be spread into the schema of `serve()`:
+ *
+ * ```js
+ * serve(0, {
+ *   ...group('/api', { auth: { permissions: ['api'] } }, {
+ *     '/users': () => users
+ *   })
+ * });
+ * ```
+ *
+ * @param {string} prefix Prefix of every route, starting with "/".
+ * @param {object} [options] Shared auth and hooks of the group.
+ * @param {object} routes Routes of the group.
+ * @returns {object} The prefixed route map.
+ */
+export function group(prefix, options, routes) {
+  if (typeof prefix !== 'string' || !prefix.startsWith('/')) {
+    throw new TypeError('Invalid route group prefix: expected a string starting with "/".');
+  }
+
+  let groupOptionsInput = options;
+  let routeMap = routes;
+
+  if (routeMap === undefined) {
+    routeMap = groupOptionsInput;
+    groupOptionsInput = undefined;
+  }
+
+  if (!routeMap || typeof routeMap !== 'object' || Array.isArray(routeMap)) {
+    throw new TypeError('Invalid route group: expected an object of routes.');
+  }
+
+  const groupOptions = normalizeGroupOptions(groupOptionsInput);
+  const result = {};
+
+  for (const [key, value] of Object.entries(routeMap)) {
+    if (RESERVED_SCHEMA_KEYS.has(key)) {
+      throw new TypeError(
+        `Invalid route group: the reserved option "${key}" cannot be declared inside a group.`
+      );
+    }
+
+    if (key.includes(' ')) {
+      const [verb, ...pathSegments] = key.trim().split(/\s+/);
+      const routePath = pathSegments.join(' ');
+      const method = verb.toUpperCase();
+
+      validateRoute(key, method, routePath);
+
+      if (method === 'RPC') {
+        if (typeof value !== 'function') {
+          throw new TypeError(`Invalid route "${key}": RPC routes need a function handler.`);
+        }
+
+        const prefixed = joinGroupPath(prefix, routePath);
+        const wrapped = (ctx) => {
+          const input = ctx.method === 'GET' ? ctx.query : (ctx.body ?? ctx.query ?? {});
+          return value(input, ctx);
+        };
+
+        for (const rpcMethod of ['POST', 'GET']) {
+          const definition = mergeGroupDefinition(
+            { handler: wrapped },
+            groupOptions,
+            `${rpcMethod} ${prefixed}`
+          );
+          result[`${rpcMethod} ${prefixed}`] = definition;
+        }
+        continue;
+      }
+
+      const prefixed = joinGroupPath(prefix, routePath);
+      let definition;
+
+      if (typeof value === 'function') {
+        definition = { handler: value };
+      } else if (value && typeof value === 'object' && !Array.isArray(value)) {
+        assertKnownKeys(key, value, METHOD_ROUTE_KEYS);
+
+        if (typeof value.handler !== 'function') {
+          throw new TypeError(
+            `Invalid route "${key}": the "handler" option must be a function.`
+          );
+        }
+        definition = { ...value };
+      } else {
+        throw new TypeError(
+          `Invalid route "${key}": the handler must be a function or an object with a handler.`
+        );
+      }
+
+      result[`${method} ${prefixed}`] = mergeGroupDefinition(
+        definition,
+        groupOptions,
+        `${method} ${prefixed}`
+      );
+    } else if (key.startsWith('/')) {
+      validateRoute(key, 'GET', key);
+
+      if (typeof value === 'function') {
+        const prefixed = joinGroupPath(prefix, key);
+        result[`GET ${prefixed}`] = mergeGroupDefinition(
+          { handler: value },
+          groupOptions,
+          `GET ${prefixed}`
+        );
+      } else if (value && typeof value === 'object' && !Array.isArray(value)) {
+        for (const name of Object.keys(value)) {
+          if (!PATH_ROUTE_KEYS.has(name) && !ROUTE_OBJECT_METHODS.has(name.toUpperCase())) {
+            throw new TypeError(
+              `Invalid route "${key}": unknown option "${name}". Allowed options: ` +
+                `${Array.from(PATH_ROUTE_KEYS).join(', ')} and the HTTP methods ` +
+                `(${Array.from(ROUTE_OBJECT_METHODS).join(', ')}).`
+            );
+          }
+        }
+
+        const shared = {};
+        for (const name of ['fields', 'query', 'params', 'validation', 'auth', 'before', 'after']) {
+          if (Object.hasOwn(value, name)) {
+            shared[name] = value[name];
+          }
+        }
+
+        const prefixed = joinGroupPath(prefix, key);
+        let registered = 0;
+
+        for (const [subVerb, subHandler] of Object.entries(value)) {
+          const method = subVerb.toUpperCase();
+
+          if (!ROUTE_OBJECT_METHODS.has(method)) {
+            continue;
+          }
+          if (typeof subHandler !== 'function') {
+            throw new TypeError(
+              `Invalid route "${key}": the method "${subVerb}" must have a function handler.`
+            );
+          }
+
+          result[`${method} ${prefixed}`] = mergeGroupDefinition(
+            { ...shared, handler: subHandler },
+            groupOptions,
+            `${method} ${prefixed}`
+          );
+          registered += 1;
+        }
+
+        if (registered === 0) {
+          throw new TypeError(
+            `Invalid route "${key}": declare at least one HTTP method ` +
+              `(${Array.from(ROUTE_OBJECT_METHODS).join(', ')}).`
+          );
+        }
+      } else {
+        throw new TypeError(`Invalid route "${key}": the handler must be a function or an object.`);
+      }
+    } else {
+      throw new TypeError(
+        `Invalid route "${key}": the path must start with "/" ` +
+          `(the reserved options are: ${Array.from(RESERVED_SCHEMA_KEYS).join(', ')}).`
+      );
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Installs one-shot SIGINT/SIGTERM handlers that close the server.
+ *
+ * @param {Function} close Closes the server.
+ * @returns {Function} Removes the signal listeners.
+ */
+function installSignalHandlers(close) {
+  let active = true;
+
+  const cleanup = () => {
+    if (!active) return;
+    active = false;
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+  };
+
+  const onSignal = () => {
+    if (!active) return;
+    cleanup();
+    try {
+      Promise.resolve(close()).catch((err) => {
+        console.error(`[server] Failed to close during shutdown: ${err?.message || err}`);
+      });
+    } catch (err) {
+      console.error(`[server] Failed to close during shutdown: ${err?.message || err}`);
+    }
+  };
+
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+
+  return cleanup;
 }
 
 /**
@@ -884,6 +1345,117 @@ function translateTlsOptions(tls) {
 }
 
 /**
+ * Normalizes one JWT public key entry (PEM or JWK).
+ */
+function normalizeJwtKey(entry, label) {
+  if (typeof entry === 'string') {
+    if (entry.trim().length === 0) {
+      throw new TypeError(`Invalid ${label}: the PEM string must not be empty.`);
+    }
+    return { pem: entry };
+  }
+
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    throw new TypeError(`Invalid ${label}: expected a PEM string or a public key object.`);
+  }
+
+  if (entry.pem !== undefined) {
+    if (typeof entry.pem !== 'string') {
+      throw new TypeError(`Invalid ${label}: "pem" must be a string.`);
+    }
+
+    const key = { pem: entry.pem };
+    for (const field of ['kid', 'alg']) {
+      if (entry[field] !== undefined) {
+        if (typeof entry[field] !== 'string') {
+          throw new TypeError(`Invalid ${label}: "${field}" must be a string.`);
+        }
+        key[field] = entry[field];
+      }
+    }
+    return key;
+  }
+
+  if (typeof entry.kty !== 'string') {
+    throw new TypeError(`Invalid ${label}: expected a PEM or a JWK with "kty".`);
+  }
+
+  const key = { kty: entry.kty };
+  for (const field of ['kid', 'alg', 'crv', 'n', 'e', 'x', 'y']) {
+    if (entry[field] !== undefined) {
+      if (typeof entry[field] !== 'string') {
+        throw new TypeError(`Invalid ${label}: "${field}" must be a string.`);
+      }
+      key[field] = entry[field];
+    }
+  }
+  return key;
+}
+
+/**
+ * Translates `publicKeys` and `jwks` into the native key list.
+ */
+function translateJwtKeys(jwt) {
+  const keys = [];
+  const publicKeys = jwt.publicKeys;
+
+  if (publicKeys !== undefined) {
+    const entries = Array.isArray(publicKeys) ? publicKeys : [publicKeys];
+    entries.forEach((entry, index) => {
+      keys.push(normalizeJwtKey(entry, `"security.auth.jwt.publicKeys[${index}]"`));
+    });
+  }
+
+  if (jwt.jwks !== undefined) {
+    const list = Array.isArray(jwt.jwks)
+      ? jwt.jwks
+      : (jwt.jwks && typeof jwt.jwks === 'object' && Array.isArray(jwt.jwks.keys)
+          ? jwt.jwks.keys
+          : null);
+
+    if (!list) {
+      throw new TypeError(
+        'Invalid "security.auth.jwt.jwks": expected an array of keys or an object with a "keys" array.'
+      );
+    }
+
+    list.forEach((entry, index) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw new TypeError(
+          `Invalid "security.auth.jwt.jwks.keys[${index}]": expected a JWK object.`
+        );
+      }
+      keys.push(normalizeJwtKey(entry, `"security.auth.jwt.jwks.keys[${index}]"`));
+    });
+  }
+
+  return keys;
+}
+
+/**
+ * Translates the `security.auth.jwt.algorithms` option.
+ */
+function translateJwtAlgorithms(algorithms) {
+  if (algorithms === undefined) {
+    return undefined;
+  }
+
+  const entries = Array.isArray(algorithms) ? algorithms : [algorithms];
+  const result = [];
+
+  for (const algorithm of entries) {
+    if (typeof algorithm !== 'string' || algorithm.trim().length === 0) {
+      throw new TypeError(
+        'Invalid "security.auth.jwt.algorithms": expected an algorithm name or an array of names.'
+      );
+    }
+    result.push(algorithm.trim());
+  }
+
+  return result;
+}
+
+/**
  * Translates the public authentication options into the native shape.
  *
  * @param {object} auth Public authentication options.
@@ -910,10 +1482,25 @@ function translateAuthOptions(auth) {
   const jwt = auth.jwt && typeof auth.jwt === 'object' ? auth.jwt : undefined;
   const allowAnonymous = auth.allowAnonymous === true;
 
-  if (Object.keys(apiKeys).length === 0 && !jwt?.secret && !allowAnonymous) {
+  if (jwt?.jwksUri !== undefined) {
+    throw new TypeError(
+      'Invalid "security.auth.jwt.jwksUri": remote JWKS endpoints are not supported. ' +
+        'Use "publicKeys" or "jwks".'
+    );
+  }
+
+  const jwtKeys = jwt ? translateJwtKeys(jwt) : [];
+  const jwtAlgorithms = jwt ? translateJwtAlgorithms(jwt.algorithms) : undefined;
+
+  if (
+    Object.keys(apiKeys).length === 0 &&
+    !jwt?.secret &&
+    jwtKeys.length === 0 &&
+    !allowAnonymous
+  ) {
     console.warn(
       '[server] WARNING: the authentication layer is enabled but no credential is configured ' +
-        '(apiKeys or jwt). Every request will be answered with 401.'
+        '(apiKeys, jwt.secret, jwt.publicKeys or jwt.jwks). Every request will be answered with 401.'
     );
   }
 
@@ -922,6 +1509,8 @@ function translateAuthOptions(auth) {
     jwtSecret: jwt?.secret,
     jwtIssuer: jwt?.issuer,
     jwtAudience: jwt?.audience,
+    jwtAlgorithms,
+    jwtKeys: jwtKeys.length > 0 ? jwtKeys : undefined,
     allowAnonymous
   };
 }
@@ -945,18 +1534,26 @@ function toArray(value) {
   return filtered.length > 0 ? filtered : undefined;
 }
 
+const ANY_OF_GROUPS = Symbol('rupress.anyOfGroups');
+
 /**
  * Extracts the permissions that a route requires.
  *
  * @param {object} definition Route definition.
- * @returns {{ permissions: string[]|undefined, anyOf: string[]|undefined }} The permissions.
+ * @returns {{ permissions: string[]|undefined, anyOf: string[]|undefined, anyOfGroups: string[][]|undefined, public: boolean }} The permissions.
  */
 function extractRouteAuth(definition) {
   const auth = definition && typeof definition.auth === 'object' ? definition.auth : {};
+  const groups = definition && Array.isArray(definition[ANY_OF_GROUPS])
+    ? definition[ANY_OF_GROUPS]
+        .map((group) => toArray(group))
+        .filter((group) => group && group.length > 0)
+    : undefined;
 
   return {
     permissions: toArray(auth.permissions),
     anyOf: toArray(auth.anyOf),
+    anyOfGroups: groups && groups.length > 0 ? groups : undefined,
     public: auth.public === true
   };
 }
@@ -1023,7 +1620,7 @@ function translateCorsOptions(cors) {
  * Validates the `staticOptions` of the schema.
  *
  * @param {object|undefined} options Public options.
- * @returns {number|undefined} The maximum size of a static file.
+ * @returns {object|undefined} The native static options.
  */
 function translateStaticOptions(options) {
   if (options === undefined || options === null) {
@@ -1034,19 +1631,95 @@ function translateStaticOptions(options) {
     throw new TypeError('Invalid "staticOptions": expected an object.');
   }
 
-  const maxBytes = options.maxBytes;
+  const allowed = new Set(['maxBytes', 'precompressed', 'compression']);
 
-  if (maxBytes === undefined) {
-    return undefined;
+  for (const name of Object.keys(options)) {
+    if (!allowed.has(name)) {
+      throw new TypeError(`Invalid "staticOptions": unknown option "${name}".`);
+    }
   }
 
-  if (!Number.isInteger(maxBytes) || maxBytes <= 0 || maxBytes > 0xffffffff) {
-    throw new TypeError(
-      'Invalid "staticOptions.maxBytes": expected an integer between 1 and 4294967295.'
-    );
+  const resolved = {
+    maxBytes: options.maxBytes,
+    precompressed: true,
+    compressionEnabled: false,
+    compressionThreshold: 1024,
+    compressionGzip: true,
+    compressionBrotli: true
+  };
+
+  if (options.maxBytes !== undefined) {
+    const maxBytes = options.maxBytes;
+
+    if (!Number.isInteger(maxBytes) || maxBytes <= 0 || maxBytes > 0xffffffff) {
+      throw new TypeError(
+        'Invalid "staticOptions.maxBytes": expected an integer between 1 and 4294967295.'
+      );
+    }
+
+    resolved.maxBytes = maxBytes;
   }
 
-  return maxBytes;
+  if (options.precompressed !== undefined) {
+    if (typeof options.precompressed !== 'boolean') {
+      throw new TypeError('Invalid "staticOptions.precompressed": expected a boolean.');
+    }
+
+    resolved.precompressed = options.precompressed;
+  }
+
+  const compression = options.compression;
+
+  if (compression !== undefined && compression !== false) {
+    if (typeof compression !== 'object' || compression === null || Array.isArray(compression)) {
+      throw new TypeError(
+        'Invalid "staticOptions.compression": expected false or an object.'
+      );
+    }
+
+    const allowedCompression = new Set(['threshold', 'gzip', 'brotli']);
+
+    for (const name of Object.keys(compression)) {
+      if (!allowedCompression.has(name)) {
+        throw new TypeError(
+          `Invalid "staticOptions.compression": unknown option "${name}".`
+        );
+      }
+    }
+
+    resolved.compressionEnabled = true;
+
+    if (compression.threshold !== undefined) {
+      if (
+        !Number.isInteger(compression.threshold) ||
+        compression.threshold < 0 ||
+        compression.threshold > 0xffffffff
+      ) {
+        throw new TypeError(
+          'Invalid "staticOptions.compression.threshold": expected an integer between 0 and 4294967295.'
+        );
+      }
+
+      resolved.compressionThreshold = compression.threshold;
+    }
+
+    for (const [name, field] of [
+      ['gzip', 'compressionGzip'],
+      ['brotli', 'compressionBrotli']
+    ]) {
+      if (compression[name] !== undefined) {
+        if (typeof compression[name] !== 'boolean') {
+          throw new TypeError(
+            `Invalid "staticOptions.compression.${name}": expected a boolean.`
+          );
+        }
+
+        resolved[field] = compression[name];
+      }
+    }
+  }
+
+  return resolved;
 }
 
 /**
@@ -1153,13 +1826,17 @@ function translateProxyRoutes(proxy) {
  * @returns {Function} The dispatcher called by the native layer.
  */
 function buildDispatcher(native, handler, validation, options = {}) {
+  const flattenHooks = (value) => {
+    if (Array.isArray(value)) return value;
+    return typeof value === 'function' ? [value] : [];
+  };
   const beforeHooks = [
-    ...(Array.isArray(options.before) ? options.before : []),
-    ...(typeof options.routeBefore === 'function' ? [options.routeBefore] : [])
+    ...flattenHooks(options.before),
+    ...flattenHooks(options.routeBefore)
   ];
   const afterHooks = [
-    ...(typeof options.routeAfter === 'function' ? [options.routeAfter] : []),
-    ...(Array.isArray(options.after) ? options.after : [])
+    ...flattenHooks(options.routeAfter),
+    ...flattenHooks(options.after)
   ];
 
   return async (payload) => {
@@ -1270,6 +1947,11 @@ export async function serve(optionsOrPort, maybeSchema) {
 
   port = validatePort(port);
 
+  if (schema.handleSignals !== undefined && typeof schema.handleSignals !== 'boolean') {
+    throw new TypeError('Invalid "handleSignals": expected a boolean.');
+  }
+  const handleSignals = schema.handleSignals === true;
+
   const nativeApp = new addon.App();
   const staticRoots = [];
   const beforeHook = typeof schema.before === 'function' ? schema.before : null;
@@ -1285,9 +1967,9 @@ export async function serve(optionsOrPort, maybeSchema) {
     nativeApp.setCors(corsConfig.enabled, corsConfig.options);
   }
 
-  const staticMaxBytes = translateStaticOptions(schema.staticOptions);
-  if (staticMaxBytes !== undefined) {
-    nativeApp.setStaticLimit(staticMaxBytes);
+  const staticOptions = translateStaticOptions(schema.staticOptions);
+  if (staticOptions !== undefined) {
+    nativeApp.setStaticOptions(staticOptions);
   }
 
   if (schema.static) {
@@ -1347,12 +2029,13 @@ export async function serve(optionsOrPort, maybeSchema) {
         const rpcPath = `/rpc/${actionName}`;
         const validation = extractValidation(actionHandler);
         const hooks = extractRouteHooks(`RPC ${actionName}`, actionHandler);
+        const { permissions, anyOf, anyOfGroups, public: isPublic } = extractRouteAuth(actionHandler);
         const rpcDispatcher = createDispatcher((ctx) => {
           const input = ctx.method === 'GET' ? ctx.query : (ctx.body ?? ctx.query ?? {});
           return handler(input, ctx);
         }, validation, hooks);
-        nativeApp.registerRoute('POST', rpcPath, rpcDispatcher);
-        nativeApp.registerRoute('GET', rpcPath, rpcDispatcher);
+        nativeApp.registerRoute('POST', rpcPath, rpcDispatcher, permissions, anyOf, isPublic, anyOfGroups);
+        nativeApp.registerRoute('GET', rpcPath, rpcDispatcher, permissions, anyOf, isPublic, anyOfGroups);
       }
     }
   }
@@ -1376,10 +2059,10 @@ export async function serve(optionsOrPort, maybeSchema) {
           const input = ctx.method === 'GET' ? ctx.query : (ctx.body ?? ctx.query ?? {});
           return value(input, ctx);
         });
-        nativeApp.registerRoute('POST', routePath, rpcDispatcher);
-        nativeApp.registerRoute('GET', routePath, rpcDispatcher);
+        nativeApp.registerRoute('POST', routePath, rpcDispatcher, undefined, undefined, undefined, undefined);
+        nativeApp.registerRoute('GET', routePath, rpcDispatcher, undefined, undefined, undefined, undefined);
       } else if (typeof value === 'function') {
-        nativeApp.registerRoute(method, routePath, createDispatcher(value));
+        nativeApp.registerRoute(method, routePath, createDispatcher(value), undefined, undefined, undefined, undefined);
       } else if (value && typeof value === 'object' && !Array.isArray(value)) {
         // 'POST /path': { fields, query, params, auth, handler }
         assertKnownKeys(key, value, METHOD_ROUTE_KEYS);
@@ -1390,7 +2073,7 @@ export async function serve(optionsOrPort, maybeSchema) {
           );
         }
 
-        const { permissions, anyOf, public: isPublic } = extractRouteAuth(value);
+        const { permissions, anyOf, anyOfGroups, public: isPublic } = extractRouteAuth(value);
         const hooks = extractRouteHooks(key, value);
         nativeApp.registerRoute(
           method,
@@ -1398,7 +2081,8 @@ export async function serve(optionsOrPort, maybeSchema) {
           createDispatcher(value.handler, extractValidation(value), hooks),
           permissions,
           anyOf,
-          isPublic
+          isPublic,
+          anyOfGroups
         );
       } else {
         throw new TypeError(
@@ -1423,7 +2107,7 @@ export async function serve(optionsOrPort, maybeSchema) {
       }
 
       const validation = extractValidation(value);
-      const { permissions, anyOf, public: isPublic } = extractRouteAuth(value);
+      const { permissions, anyOf, anyOfGroups, public: isPublic } = extractRouteAuth(value);
       const hooks = extractRouteHooks(key, value);
       let registered = 0;
 
@@ -1446,7 +2130,8 @@ export async function serve(optionsOrPort, maybeSchema) {
           createDispatcher(subHandler, validation, hooks),
           permissions,
           anyOf,
-          isPublic
+          isPublic,
+          anyOfGroups
         );
         registered += 1;
       }
@@ -1458,7 +2143,7 @@ export async function serve(optionsOrPort, maybeSchema) {
         );
       }
     } else if (key.startsWith('/') && typeof value === 'function') {
-      nativeApp.registerRoute('GET', key, createDispatcher(value));
+      nativeApp.registerRoute('GET', key, createDispatcher(value), undefined, undefined, undefined, undefined);
     } else if (key.startsWith('/')) {
       throw new TypeError(`Invalid route "${key}": the handler must be a function or an object.`);
     } else {
@@ -1478,19 +2163,38 @@ export async function serve(optionsOrPort, maybeSchema) {
   // IPv6 addresses must be wrapped in brackets to build a valid URL.
   const urlHost = host.includes(':') ? `[${host}]` : host;
 
+  let closePromise = null;
+  let removeSignalHandlers = null;
+
+  /**
+   * Stops the server and resolves with `{ drained, active }`.
+   *
+   * @param {number} [timeoutMs] Time allowed for the active connections.
+   */
+  function close(timeoutMs) {
+    if (removeSignalHandlers) {
+      const cleanup = removeSignalHandlers;
+      removeSignalHandlers = null;
+      cleanup();
+    }
+
+    if (!closePromise) {
+      closePromise = nativeApp.close(timeoutMs);
+    }
+
+    return closePromise;
+  }
+
+  if (handleSignals) {
+    removeSignalHandlers = installSignalHandlers(close);
+  }
+
   return {
     port: actualPort,
     host,
     url: `http://${urlHost}:${actualPort}`,
     native: nativeApp,
-    /**
-     * Stops the server and resolves with `{ drained, active }`.
-     *
-     * @param {number} [timeoutMs] Time allowed for the active connections.
-     */
-    close(timeoutMs) {
-      return nativeApp.close(timeoutMs);
-    }
+    close
   };
 }
 
@@ -1498,11 +2202,34 @@ export async function serve(optionsOrPort, maybeSchema) {
  * Object-oriented class for backward compatibility and imperative workflows.
  */
 export class App {
-  constructor() {
+  constructor(options = {}) {
+    let handleSignals = false;
+
+    if (typeof options === 'boolean') {
+      handleSignals = options;
+    } else if (options !== undefined && options !== null) {
+      if (typeof options !== 'object' || Array.isArray(options)) {
+        throw new TypeError('Invalid App options: expected an object or a boolean.');
+      }
+
+      if (options.handleSignals !== undefined) {
+        if (typeof options.handleSignals !== 'boolean') {
+          throw new TypeError('Invalid "handleSignals": expected a boolean.');
+        }
+        handleSignals = options.handleSignals;
+      }
+    }
+
     this._native = new addon.App();
     this._staticRoots = [];
     this._beforeHooks = [];
     this._afterHooks = [];
+    this._closePromise = null;
+    this._removeSignalHandlers = null;
+
+    if (handleSignals) {
+      this.handleSignals(true);
+    }
   }
 
   /**
@@ -1529,7 +2256,8 @@ export class App {
       }),
       auth.permissions,
       auth.anyOf,
-      auth.public
+      auth.public,
+      auth.anyOfGroups
     );
   }
 
@@ -1573,6 +2301,26 @@ export class App {
     return this;
   }
 
+  /**
+   * Registers routes under a common prefix with shared auth and hooks.
+   *
+   * @param {string} prefix Prefix of every route, starting with "/".
+   * @param {object} [options] Shared auth and hooks of the group.
+   * @param {object} routes Routes of the group.
+   * @returns {App} This application.
+   */
+  group(prefix, options, routes) {
+    const map = group(prefix, options, routes);
+
+    for (const [key, definition] of Object.entries(map)) {
+      const [verb, ...pathSegments] = key.split(/\s+/);
+      const routePath = pathSegments.join(' ');
+      this._register(verb, routePath, definition.handler, definition);
+    }
+
+    return this;
+  }
+
   static(prefix, dir) {
     validateStaticDirectory(dir);
     this._native.addStatic(prefix, dir);
@@ -1597,13 +2345,13 @@ export class App {
   }
 
   staticOptions(options) {
-    const maxBytes = translateStaticOptions(options);
+    const resolved = translateStaticOptions(options);
 
-    if (maxBytes === undefined) {
-      throw new TypeError('Invalid "staticOptions": the "maxBytes" option is required.');
+    if (resolved === undefined) {
+      throw new TypeError('Invalid "staticOptions": expected an object.');
     }
 
-    this._native.setStaticLimit(maxBytes);
+    this._native.setStaticOptions(resolved);
     return this;
   }
 
@@ -1669,6 +2417,30 @@ export class App {
   }
 
   /**
+   * Enables or disables the SIGINT/SIGTERM handlers that call `close()`.
+   *
+   * @param {boolean} [enabled] Whether to install the handlers.
+   * @returns {App} This application.
+   */
+  handleSignals(enabled = true) {
+    if (typeof enabled !== 'boolean') {
+      throw new TypeError('Invalid "handleSignals": expected a boolean.');
+    }
+
+    if (enabled) {
+      if (!this._removeSignalHandlers) {
+        this._removeSignalHandlers = installSignalHandlers(() => this.close());
+      }
+    } else if (this._removeSignalHandlers) {
+      const cleanup = this._removeSignalHandlers;
+      this._removeSignalHandlers = null;
+      cleanup();
+    }
+
+    return this;
+  }
+
+  /**
    * Starts the server and resolves with the port that was actually bound.
    *
    * @param {number} port Port number (`0` lets the operating system choose one).
@@ -1686,7 +2458,17 @@ export class App {
    * @returns {Promise<{ drained: boolean, active: number }>}
    */
   close(timeoutMs) {
-    return this._native.close(timeoutMs);
+    if (this._removeSignalHandlers) {
+      const cleanup = this._removeSignalHandlers;
+      this._removeSignalHandlers = null;
+      cleanup();
+    }
+
+    if (!this._closePromise) {
+      this._closePromise = this._native.close(timeoutMs);
+    }
+
+    return this._closePromise;
   }
 }
 

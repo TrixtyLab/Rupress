@@ -136,9 +136,11 @@ Every handler receives a single object:
 ```js
 'GET /orders/:id': (ctx) => {
   ctx.method;   // 'GET'
-  ctx.path;     // '/orders/42'
+  ctx.path;     // '/orders/42' (raw)
+  ctx.pathname; // '/orders/42' (decoded)
   ctx.params;   // { id: '42' }
   ctx.query;    // { page: '2', filter: 'active' }
+  ctx.queryAll; // { page: ['2'], filter: ['active'] }
   ctx.headers;  // { 'content-type': 'application/json', ... }
   ctx.body;     // the parsed body (object, string or null)
   ctx.rawBody;  // the body without parsing
@@ -148,9 +150,9 @@ Every handler receives a single object:
 ```
 
 - `params` and `query` are **percent-decoded** (`%20` becomes a space); `ctx.path` keeps the raw
-  path.
-- The body is parsed as JSON only when `content-type` includes `application/json`; otherwise it
-  is delivered as a string. The body values are not percent-decoded.
+  path and `ctx.pathname` exposes the decoded one.
+- The body is parsed as JSON when `content-type` includes `application/json`, and as a plain
+  object when it is `application/x-www-form-urlencoded`; otherwise it is delivered as a string.
 - The values of `query` and `params` arrive as **strings**; when you declare a type in the
   validation schema they are converted to that type.
 
@@ -220,6 +222,8 @@ app.post("/users", ({ body }) => ({ created: body }));
 
 const port = await app.listen(3000, "127.0.0.1");
 console.log(`Listening on port ${port}`);
+
+await app.close(); // waits for the active connections and stops the server
 ```
 
 ## Next steps
