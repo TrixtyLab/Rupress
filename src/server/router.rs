@@ -138,13 +138,83 @@ fn normalize_path(path: &str) -> String {
 }
 
 /**
+ * A static directory served under a URL prefix.
+ *
+ * `spa` is the validated entry point served by the mount when no route or file
+ * matches. `None` inherits the global fallback for the root mount and disables
+ * the fallback for a nested mount; an empty string explicitly disables it.
+ */
+#[derive(Clone, Debug)]
+pub struct StaticMount {
+    pub prefix: String,
+    pub dir: PathBuf,
+    pub spa: Option<String>,
+    pub clean_urls: Option<bool>,
+}
+
+/**
+ * Normalizes and validates the prefix of a static mount.
+ *
+ * The prefix always starts with `/`, has no trailing slash (except `/`) and
+ * rejects query strings, fragments, backslashes, control characters, empty
+ * segments and traversal components.
+ */
+pub fn normalize_static_prefix(prefix: &str) -> std::result::Result<String, String> {
+    if prefix.is_empty() {
+        return Err("The static prefix cannot be empty.".to_string());
+    }
+
+    if prefix
+        .bytes()
+        .any(|byte| byte == b'?' || byte == b'#' || byte == b'\\' || byte < 0x20 || byte == 0x7f)
+    {
+        return Err(format!(
+            "Invalid static prefix '{}': it cannot contain '?', '#', '\\' or control characters.",
+            prefix
+        ));
+    }
+
+    let mut normalized = if prefix.starts_with('/') {
+        prefix.to_string()
+    } else {
+        format!("/{}", prefix)
+    };
+
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+
+    if normalized == "/" {
+        return Ok(normalized);
+    }
+
+    for segment in normalized.split('/').skip(1) {
+        if segment.is_empty() {
+            return Err(format!(
+                "Invalid static prefix '{}': it cannot contain empty segments.",
+                prefix
+            ));
+        }
+
+        if segment == "." || segment == ".." {
+            return Err(format!(
+                "Invalid static prefix '{}': it cannot contain '.' or '..' segments.",
+                prefix
+            ));
+        }
+    }
+
+    Ok(normalized)
+}
+
+/**
  * Method-aware radix tree router based on matchit, with fallback and static directory support.
  */
 #[derive(Default)]
 pub struct MethodRouter {
     routers: HashMap<String, matchit::Router<(Arc<HandlerTsfn>, RouteAuth)>>,
     fallback: Option<Arc<HandlerTsfn>>,
-    static_routes: Vec<(String, PathBuf)>,
+    static_routes: Vec<StaticMount>,
     cors: CorsConfig,
 }
 
@@ -166,16 +236,36 @@ impl MethodRouter {
         self.cors.clone()
     }
 
-    pub fn add_static(&mut self, prefix: String, dir: PathBuf) {
-        let clean_prefix = if prefix.starts_with('/') {
-            prefix
-        } else {
-            format!("/{}", prefix)
-        };
-        self.static_routes.push((clean_prefix, dir));
+    pub fn add_static(
+        &mut self,
+        prefix: String,
+        dir: PathBuf,
+        spa: Option<String>,
+        clean_urls: Option<bool>,
+    ) -> std::result::Result<(), String> {
+        let clean_prefix = normalize_static_prefix(&prefix)?;
+
+        if self
+            .static_routes
+            .iter()
+            .any(|mount| mount.prefix == clean_prefix)
+        {
+            return Err(format!(
+                "A static mount for the prefix '{}' is already registered.",
+                clean_prefix
+            ));
+        }
+
+        self.static_routes.push(StaticMount {
+            prefix: clean_prefix,
+            dir,
+            spa,
+            clean_urls,
+        });
+        Ok(())
     }
 
-    pub fn get_static_routes(&self) -> Vec<(String, PathBuf)> {
+    pub fn get_static_routes(&self) -> Vec<StaticMount> {
         self.static_routes.clone()
     }
 

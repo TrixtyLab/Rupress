@@ -11,9 +11,10 @@ JavaScript takes care of the logic of the application.
   │  http.js  (statuses) │ ─────▶ │  · Router (matchit)              │
   │  validation.js       │ N-API  │  · Rate limiter                  │
   │  hooks (auth/store)  │ ◀─────▶│  · Auth, sessions, CSRF          │
-  └──────────────────────┘        │  · Multipart + body limits       │
-                                  │  · Security headers              │
-                                  │  · Static files + SPA            │
+  │  cli.js (rupress)    │        │  · Multipart + body limits       │
+  └──────────────────────┘        │  · Security headers              │
+                                  │  · Static mounts + clean URLs    │
+                                  │  · SPA fallback per mount        │
                                   │  · Proxy + WebSocket tunnel      │
                                   │  · TLS for the HTTPS proxy       │
                                   │  · Interim (1xx) responses       │
@@ -22,7 +23,10 @@ JavaScript takes care of the logic of the application.
 
 Static credentials (API keys, JWT), sessions, cookies, CSRF and multipart bodies are handled in
 Rust. Optional JavaScript hooks (`security.auth.provider`, `resolveUser`, external session
-store) are called across the same N-API boundary through a request/response bridge.
+store) are called across the same N-API boundary through a request/response bridge. The `rupress`
+command line (`bin/rupress.js` → `cli.js`) is another JavaScript client of `serve()`: it parses
+flags and the optional JSON config, assembles the schema, resolves the port and calls the same
+engine. See [CLI](./cli.md).
 
 ---
 
@@ -32,15 +36,15 @@ store) are called across the same N-API boundary through a request/response brid
 
 | File | Responsibility |
 | --- | --- |
-| `server.rs` | The engine: accept connections, apply the protections, resolve the routes, load sessions, validate CSRF, parse multipart, dispatch to the handler and build the response. |
-| `router.rs` | The method router (based on `matchit`), the fallback and the static directories. |
+| `server.rs` | The engine: accept connections, apply the protections, resolve the routes, load sessions, validate CSRF, parse multipart, dispatch to the handler, resolve the static mounts (clean URLs, directory index, SPA per mount) and build the response. |
+| `router.rs` | The method router (based on `matchit`), the fallback, the static mounts and the normalization of their prefixes. |
 | `security.rs` | The fixed window rate limiter. |
 | `auth.rs` | The API keys, the JWT verification and the permissions of the routes. |
 | `session.rs` | The in-memory session store, session/CSRF options, cookie serialization and session update parsing. |
 | `hooks.rs` | The async bridge to JavaScript hooks: request ids, timeouts, bounded pending calls and error mapping. |
 | `proxy.rs` | The reverse proxy and the WebSocket tunnel. |
 | `tls.rs` | The TLS client used by the HTTPS proxy. |
-| `mime.rs` | The MIME types and the cache policy. |
+| `mime.rs` | The MIME types (including `.webmanifest`, `.vtt` and `.m3u8`) and the cache policy. |
 | `url.rs` | The percent-encoding decoding. |
 | `types.rs` | The contract between Rust and JavaScript (the N-API objects, including hook payloads). |
 | `app.rs` | The application binding (`App`) and the configuration. |
@@ -51,7 +55,8 @@ store) are called across the same N-API boundary through a request/response brid
 | --- | --- |
 | `http.js` | The HTTP status system: registry, classes, factories and helpers. |
 | `validation.js` | The declarative validation of the fields, the query and the parameters. |
-| `index.js` | The server API: `serve()`, `App`, the context, the hook dispatcher and the normalization of the responses (cookies, session updates, CSRF, multipart). |
+| `index.js` | The server API: `serve()`, `App`, the validation of static mounts and clean URLs, the context, the hook dispatcher and the normalization of the responses (cookies, session updates, CSRF, multipart). |
+| `cli.js` | The `rupress` command: flags, JSON config parsing, port probing, schema assembly, banner, clipboard and signal shutdown. |
 | `index.d.ts` | The TypeScript types. |
 | `errors.js` | A compatibility proxy that re-exports `http.js`. |
 
@@ -74,9 +79,9 @@ store) are called across the same N-API boundary through a request/response brid
 | **Finalization** | The session update is persisted before the response is built (store failures can still answer `503`/`500`); pending cookies and the session cookie are appended as separate `Set-Cookie` headers; interim responses are queued before the final body. |
 | **405** | When another method matches the path, the answer is `405` with `Allow`. It happens before the fallback and the static files. |
 | **`notFound`** | When no route matches and the schema has a `notFound` hook, it is dispatched before the static files, the proxy and the SPA. |
-| **Static files** | When there was no match (and no `notFound`), a static file is looked up. Dotfiles and traversal attempts answer `404` before this step (`.well-known` is the exception). |
+| **Static files** | When there was no match (and no `notFound`), the longest matching mount on a segment boundary is selected. Dotfiles and traversal attempts answer `404` before this step (`.well-known` is the exception). Clean URLs answer `301` for an existing `.html` file and resolve `/path` to `path.html`; otherwise the exact file or the directory `index.html` is served. |
 | **Proxy** | When there was no match and there is a proxy route, the request is delegated with the raw body bytes untouched. |
-| **SPA** | When there was no match and there is an entry point, it is served. |
+| **SPA** | When there was no match and the matched mount has an entry point (or the root mount inherits the global `spa` value), it is served. |
 | **404** | When nothing matches, the standard JSON envelope is answered. |
 
 ---
@@ -226,9 +231,11 @@ object at most 64 KiB) before being persisted.
 | The errors share a JSON envelope | The client always receives the same shape, no matter where the error comes from. |
 | The proxy goes **after** the routes | The API routes are never lost behind the dev server. |
 | The static files are canonicalized | It is the correct way to block the traversal (it also works with symbolic links). |
+| Mounts resolve by the longest prefix | Nested mounts keep working regardless of declaration order and a mount never captures sibling paths. |
 | The dispatch queue is bounded | A blocked event loop must not be able to exhaust the memory. |
 | The authentication runs in Rust | No round trip per request, and the comparison is constant time. |
 | JavaScript hooks go through a bounded request/response bridge | Credentials and session stores can live in any database while the HTTP engine stays in Rust; ids, timeouts and a bounded pending map keep a blocked event loop from leaking memory. |
 | Sessions are issued lazily and rotated on login | Anonymous visitors get no cookie, and fixing a session after login prevents session fixation. |
 | CSRF is automatic with sessions and constant time | State-changing browser requests are protected without extra configuration; header-authenticated machine traffic stays stateless. |
 | TLS uses `rustls` | Pure Rust: no OpenSSL dependency and the same behaviour on every platform. |
+| The CLI is a JavaScript wrapper around `serve()` | Static builds reuse the exact engine and defaults of the API; JSON configuration needs no application runtime and adds no dependencies. |

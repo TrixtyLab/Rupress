@@ -40,8 +40,9 @@ const server = await serve({
 | `port`            | `number`            | `3000`        | The port to listen on.                                               |
 | `host`            | `string`            | `'127.0.0.1'` | The interface to listen on. IPv6 is supported (`'::1'`).             |
 | `cors`            | `boolean \| object` | `false`       | Enables CORS and answers the `OPTIONS` preflight.                    |
-| `static`          | `string \| object`  | —             | Directory (or `prefix → directory` map) of static files.             |
+| `static`          | `string \| object`  | —             | Directory (or `prefix → directory` / `StaticMountOptions` map) of static files. |
 | `staticOptions`   | `object`            | —             | Delivery of the static handler (`maxBytes`, `precompressed`, `compression`; see below). |
+| `cleanUrls`       | `boolean`           | `false`       | Redirects `.html` files to clean URLs and serves extensionless `.html` files. |
 | `spa`             | `boolean \| string` | —             | Serves the entry point when no route matches.                        |
 | `cache`           | `object`            | —             | Cache policy of the static files.                                    |
 | `proxy`           | `object`            | —             | Routes delegated to another server (`prefix → URL` map, see below).  |
@@ -250,6 +251,51 @@ await serve(3000, {
 });
 ```
 
+### Clean URLs
+
+Clean URLs are disabled by default (`cleanUrls: false`). With `cleanUrls: true`, `GET` and `HEAD`
+requests for existing `.html` files answer `301` to the extensionless URL (`/about.html` →
+`/about`, `/index.html` → `/`, `/app/index.html` → `/app`) preserving the query string, and an
+extensionless path resolves to `<path>.html` after the exact file and the directory `index.html`.
+Missing `.html` files and other methods are not redirected. The redirects carry the configured
+CORS and security headers and only emit a safe single-slash `Location`. A mount can override the
+global setting with its own `cleanUrls` boolean.
+
+### Static mounts
+
+The `static` object maps URL prefixes to directories or to mount options objects:
+
+```js
+await serve(3000, {
+  static: {
+    "/": { dir: "./dist", spa: true },
+    "/app": { dir: "./app/dist", spa: "shell.html", cleanUrls: true },
+    "/docs": "./docs/build",
+  },
+});
+```
+
+| Option       | Type                | Description                                                                                   |
+| ------------ | ------------------- | --------------------------------------------------------------------------------------------- |
+| `dir`        | `string`            | Directory served under the prefix (required when the value is an object).                     |
+| `spa`        | `boolean \| string` | `true` uses `<dir>/index.html`; a non-empty relative path uses that file inside the mount directory; `false` disables the fallback. |
+| `cleanUrls`  | `boolean`           | Overrides the global `cleanUrls` for this mount; inherits the global value when omitted.      |
+
+- Prefixes always start with `/`, lose the trailing slash (except `/`) and reject empty prefixes,
+  `?`, `#`, `\`, control characters, empty segments and `.`/`..` segments. Duplicate normalized
+  prefixes are rejected.
+- The longest matching prefix on a segment boundary wins, independent of declaration order
+  (`/app/admin` takes precedence over `/app`; `/app` never matches `/apple`).
+- A non-root mount without `spa` has no fallback and never falls into another mount's entry
+  point or the global SPA. The root mount (`/`) inherits the global `spa` value when its own `spa`
+  is omitted; `spa: false` disables it explicitly.
+- The `spa` path must stay inside the mount directory (absolute paths, `..` escapes and
+  backslashes are rejected).
+- Static files are still resolved before proxy routes and the SPA fallback.
+
+In the [App](#the-app-class) class, `app.static(prefix, dir, { spa, cleanUrls })` registers a
+mount with the same rules and `app.cleanUrls(enabled = true)` toggles the global setting.
+
 ### The proxy routes
 
 A route can be a plain URL or an object with `target` and `rewrite`:
@@ -418,8 +464,10 @@ app.all("/path", handler); // every verb
 app.group("/api", { auth: { permissions: ["api"] } }, { "/users": () => users });
 
 app.static("/assets", "./public"); // validates the directory at registration
+app.static("/app", "./app/dist", { spa: true, cleanUrls: true });
 app.staticOptions({ maxBytes: 8 * 1024 * 1024, precompressed: true });
 app.spa(); // or spa("./dist/index.html")
+app.cleanUrls(true); // or cleanUrls(false)
 app.cache({ maxAge: 3600, immutableMaxAge: 31536000 });
 app.proxy({ "/api": { target: "http://localhost:8080", rewrite: "/v1" } });
 app.cors(true); // or cors({ origins: ["https://app.example.com"], credentials: true })
@@ -667,7 +715,7 @@ const server = await serve(3000, schema);
 ```
 
 `RequestContext`, `RouteHandler`, `RouteOptions`, `ServerSchema`, `ServerInstance`,
-`SecurityOptions`, `AuthOptions`, `CorsOptions`, `StaticOptions`, `ProxyRoutes`, `CloseResult`,
-`FieldOptions`, `HttpStatus`, `Session`, `SessionOptions`, `SessionStore`, `CsrfOptions`,
-`CookieOptions`, `AuthProvider`, `ResolveUserHook` and `MultipartFile`, plus every response
-class, are exported from `dist/index.d.ts`.
+`SecurityOptions`, `AuthOptions`, `CorsOptions`, `StaticOptions`, `StaticMountOptions`,
+`ProxyRoutes`, `CloseResult`, `FieldOptions`, `HttpStatus`, `Session`, `SessionOptions`,
+`SessionStore`, `CsrfOptions`, `CookieOptions`, `AuthProvider`, `ResolveUserHook` and
+`MultipartFile`, plus every response class, are exported from `dist/index.d.ts`.

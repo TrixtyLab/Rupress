@@ -27,6 +27,9 @@
   "license": "SEE LICENSE IN LICENSE.md",
   "author": "JmaxDev",
   "main": "./index.js",
+  "bin": {
+    "rupress": "./bin/rupress.js"
+  },
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
@@ -45,6 +48,7 @@
   },
   "files": [
     "index.js",
+    "bin",
     "dist",
     "doc",
     "assets",
@@ -69,7 +73,8 @@
     "test:features": "node ./test/features.test.js",
     "test:security": "node ./test/security.test.js",
     "test:advanced": "node ./test/advanced.test.js",
-    "test:state": "node ./test/state.test.js"
+    "test:state": "node ./test/state.test.js",
+    "test:cli": "node ./test/cli.test.js"
   },
   "engines": {
     "node": ">=26"

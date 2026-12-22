@@ -98,7 +98,74 @@ A directory serves its own `index.html` (`/docs` answers `docs/index.html`). The
 directory is the only hidden directory that is public, so the standard discovery documents work
 without exposing `.env` or `.git`.
 
-### Several directories
+Common frontend formats have built-in MIME types, including `.js`/`.mjs`
+(`application/javascript; charset=utf-8`), `.webmanifest` (`application/manifest+json`), `.vtt`
+(`text/vtt; charset=utf-8`) and `.m3u8` (`application/vnd.apple.mpegurl`).
+
+### Clean URLs
+
+Clean URLs are **disabled by default** in the API and enabled by default in the [CLI](./cli.md).
+Enable them with `cleanUrls: true`:
+
+```js
+await serve(3000, {
+  static: "./dist",
+  cleanUrls: true,
+});
+```
+
+They apply only to `GET` and `HEAD`:
+
+| Request                | Result when clean URLs are enabled                                          |
+| ---------------------- | --------------------------------------------------------------------------- |
+| `/about.html`          | `301` to `/about` when `about.html` exists.                                 |
+| `/about.html?tab=1`    | `301` to `/about?tab=1` (the query string is preserved).                    |
+| `/index.html`          | `301` to `/`.                                                               |
+| `/app/index.html`      | `301` to `/app`.                                                            |
+| `/about`               | Serves `about.html` after exact files and directory indexes.                |
+| `/missing.html`        | No redirect: continues to the proxy, the SPA fallback or `404`.             |
+| `POST /about.html`     | No redirect: the normal method handling applies.                            |
+
+The redirect is answered before the proxy and the SPA fallback, carries the CORS and security
+headers, and only points to a safe single-slash path (protocol-relative `//`, backslashes, `#`,
+control characters and non-ASCII are never reflected). A mount can override the global setting
+with its own `cleanUrls` boolean.
+
+### Several directories and mounts
+
+`static` accepts a map from URL prefix to directory or to a mount options object:
+
+```js
+await serve(3000, {
+  static: {
+    "/": { dir: "./dist", spa: true }, // SPA entry point from ./dist/index.html
+    "/app": { dir: "./app/dist", spa: "shell.html", cleanUrls: true },
+    "/docs": "./docs/build", // no fallback
+    "/admin": { dir: "./admin/dist", spa: false, cleanUrls: false },
+  },
+});
+```
+
+Each mount entry is a directory path or an object with:
+
+| Option       | Type                | Description                                                                         |
+| ------------ | ------------------- | ----------------------------------------------------------------------------------- |
+| `dir`        | `string`            | Directory served under the prefix (required).                                       |
+| `spa`        | `boolean \| string` | `true` uses `<mount>/index.html`; a relative path (for example `"shell.html"`) uses that file inside the mount; `false` disables the fallback. The path cannot escape the mount directory. |
+| `cleanUrls`  | `boolean`           | Overrides the global `cleanUrls` setting for the paths of this mount.               |
+
+- Prefixes are normalized: a leading `/` is added and the trailing `/` is removed (except `/`).
+  Empty prefixes, `?`, `#`, `\`, control characters, empty segments and `.`/`..` segments are
+  rejected. Duplicate normalized prefixes fail at startup.
+- The **longest matching prefix on a segment boundary** owns the request, regardless of the
+  declaration order: `/app/admin` wins over `/app`, and `/app` does not capture `/apple`.
+- A non-root mount without its own `spa` has **no** fallback; unknown paths under `/app` never
+  fall into another mount's entry point or the global SPA. The root mount (`"/"`) inherits the
+  global `spa` option when its own is omitted. The fallback only answers `GET` and `HEAD`.
+- Lookup order is unchanged: static files first, then proxy routes, then the SPA fallback of the
+  matched mount.
+- For the imperative API, `app.static(prefix, dir, { spa, cleanUrls })` registers a mount and
+  `app.cleanUrls(enabled)` toggles the global setting.
 
 ```js
 await serve(3000, {
@@ -109,6 +176,10 @@ await serve(3000, {
   spa: "./dist/index.html",
 });
 ```
+
+The [CLI](./cli.md) exposes the same mounts through `--mount` and the `mounts` JSON key; see the
+[CLI guide](./cli.md) for framework recipes (Vite, CRA, Next static export, Nuxt, Astro,
+SvelteKit) and the defaults it changes.
 
 ---
 
@@ -153,14 +224,14 @@ only happens for matched application routes.
 
 ### The resolution order
 
-| Order  | Source                            | Answered by         |
-| ------ | --------------------------------- | ------------------- |
-| First  | Application routes                | your handlers       |
-| Second | `notFound` hook (when configured) | your handler        |
-| Third  | Static files                      | the build folder    |
-| Fourth | Proxy                             | the Vite dev server |
-| Fifth  | SPA fallback                      | the index.html      |
-| Last   | Nothing                           | 404                 |
+| Order  | Source                                        | Answered by         |
+| ------ | --------------------------------------------- | ------------------- |
+| First  | Application routes                            | your handlers       |
+| Second | `notFound` hook (when configured)             | your handler        |
+| Third  | Static files (mounts, clean URLs)             | the build folder    |
+| Fourth | Proxy                                         | the Vite dev server |
+| Fifth  | SPA fallback of the matched mount             | the entry point     |
+| Last   | Nothing                                       | 404                 |
 
 The API routes always win, so the proxy never interferes with the backend. The `notFound` hook
 replaces the static files, the proxy and the SPA fallback when it is configured, and a `405` is
@@ -309,7 +380,10 @@ export default defineConfig({
 
 - The static files are served through their **canonical** path and validated against the root
   directory: the traversal attempts (`../`, `%2e%2e`) and the symbolic links pointing outside
-  are rejected with `404`.
+  are rejected with `404`. Each mount is validated against its own canonical directory.
+- Clean URL redirects only apply to existing `.html` files on `GET`/`HEAD` and build their
+  `Location` from a safe single-slash path; dotfiles and traversal paths never redirect, and the
+  redirect carries the configured CORS and security headers.
 - The hidden files (`.env`, `.git`…) are **not** served by the static files, the proxy or the
   SPA, including their encoded forms (`/%2eenv`). Without a `notFound` hook they answer `404`;
   the hook still runs for them. They never fall back to the SPA. `.well-known` is the only

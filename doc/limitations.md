@@ -50,6 +50,14 @@ front of it or next to it.
   deflate, no dynamic compression of route/proxy responses and no streaming compression; compressed
   output is buffered in memory. `Range` requests never use dynamic compression, and a sibling file
   always wins over recompressing the identity file.
+- **Clean URLs** are opt-in in the API (`cleanUrls: true`) and enabled by default in the CLI:
+  only existing `.html` files redirect on `GET`/`HEAD`, and extensionless paths resolve to
+  `<path>.html`. There is no configurable trailing slash policy, no custom `redirects`/`rewrites`
+  and no per-glob headers.
+- **Static mounts** accept only `dir`, `spa` and `cleanUrls`. Cache, compression, CORS and
+  security settings remain global, and the longest matching prefix on a segment boundary owns the
+  request. A non-root mount without `spa` has no fallback; only the root mount inherits the global
+  `spa` setting.
 - The root `/` and every subdirectory resolve to their own `index.html` (`/docs` →
   `docs/index.html`). There is no directory listing.
 - **Dotfiles are blocked** in the static files, the proxy and the SPA fallback, including `.env`
@@ -170,9 +178,10 @@ front of it or next to it.
 
 ## Imperative API
 
-`new App()` covers routes, `group()`, static files, `staticOptions`, `spa`, `cache`, `proxy`,
-`cors`, `security`, `notFound`, `before`, `after`, `handleSignals()`, `listen()` and `close()`.
-`app.static()` validates that the directory exists at registration time.
+`new App()` covers routes, `group()`, static files, `staticOptions`, `spa`, `cleanUrls`, `cache`,
+`proxy`, `cors`, `security`, `notFound`, `before`, `after`, `handleSignals()`, `listen()` and
+`close()`. `app.static(prefix, dir, { spa, cleanUrls })` validates the directory and options at
+registration time.
 
 ## CORS and browser protections
 
@@ -192,6 +201,24 @@ front of it or next to it.
   ranges; deny wins over allow) and are evaluated against the resolved client IP. There is no
   per-route IP policy and no dynamic firewall or fail2ban integration.
 
+## Command line interface
+
+- `rupress` is a **JavaScript wrapper over `serve()`** for built static files: it validates the flags
+  and optional JSON config (`.rupressrc.json` or `-c`), builds the static schema and starts the
+  same engine. It never loads JavaScript configuration and cannot register routes, hooks,
+  authentication or sessions; use `serve()` for those.
+- There is **no SPA auto-detection**: `-s` / `--single` is required to serve the entry point for
+  unknown routes, so multi-page sites and static exports keep answering `404`.
+- There is **no SSR, ISR, framework runtime, bundling or HMR**. Only the output directory is
+  served; during development, explicit `proxy` routes can forward missing paths and WebSocket
+  upgrades to the framework dev server (see [CLI](./cli.md)).
+- No directory listing, `rewrites`, `redirects`, `trailingSlash`, render-single mode or per-glob
+  headers. Flat headers come from `security.headers`, and per-mount `spa`/`cleanUrls` are the only
+  mount-level overrides.
+- When the requested port is occupied, the CLI probes the following ports up to `65535` unless
+  `-u` / `--no-port-switching` is passed. Clipboard copy is best-effort, only on an interactive
+  terminal and skipped with `-n` / `--no-clipboard`.
+
 ## Platform and packaging
 
 - The published package ships native bindings for **Windows x64** and **Linux x64** only. macOS
@@ -199,5 +226,7 @@ front of it or next to it.
   the published artifacts.
 - The package is **ESM only**: there is no CommonJS entry point.
 - **Node.js 26 or newer** is required.
-- Structured logging, persistence, clustering, hot reload and configuration files are left to the
-  application.
+- The CLI entry point (`bin/rupress.js`) and its implementation (`dist/cli.js`) are plain
+  JavaScript; no runtime dependencies or framework packages are installed.
+- Structured logging, persistence, clustering, hot reload and JavaScript configuration files are
+  left to the application.

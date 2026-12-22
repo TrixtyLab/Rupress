@@ -17,7 +17,7 @@ use hyper::header::{
     ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
     ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD,
     CONTENT_ENCODING, CONTENT_RANGE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE,
-    LAST_MODIFIED, ORIGIN, RANGE, SET_COOKIE, VARY,
+    LAST_MODIFIED, LOCATION, ORIGIN, RANGE, SET_COOKIE, VARY,
 };
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -38,7 +38,7 @@ use crate::auth::{
 use crate::hooks::{HookError, HookRuntime};
 use crate::mime::{cache_control, get_mime_type};
 use crate::proxy::{self, ProxyRoute};
-use crate::router::{CorsConfig, MethodRouter};
+use crate::router::{CorsConfig, MethodRouter, StaticMount};
 use crate::security::{resolve_client_ip, RateLimiter, SecurityConfig, SecurityHeadersConfig};
 use crate::session::{
     is_valid_token, now_millis, parse_cookies, parse_external_session, parse_session_update,
@@ -449,65 +449,232 @@ fn is_public_asset_path(path: &str) -> bool {
 }
 
 /**
- * Resolves the file of the static routes that serves a path.
- *
- * The path is canonicalized and validated against the root directory, so traversal
- * attempts and symlinks pointing outside are rejected.
+ * Outcome of resolving a request against the static mounts.
  */
-fn resolve_static_file(path: &str, static_routes: &[(String, PathBuf)]) -> Option<PathBuf> {
-    for (prefix, dir) in static_routes {
-        let matched = if prefix == "/" {
-            Some(path.trim_start_matches('/'))
-        } else if path == *prefix {
-            Some("")
-        } else if let Some(stripped) = path.strip_prefix(prefix) {
-            if stripped.starts_with('/') {
-                Some(stripped.trim_start_matches('/'))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+enum StaticResolution {
+    /// The file that serves the request.
+    File(PathBuf),
+    /// A permanent redirect to the clean URL of an `.html` file.
+    Redirect(String),
+}
 
-        let Some(rel) = matched else {
-            continue;
-        };
+/**
+ * The path of a request relative to the prefix of a mount.
+ *
+ * A non-root prefix only matches complete segments, so `/app` matches `/app`
+ * and `/app/users` but not `/apple`.
+ */
+fn relative_in_mount<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix == "/" {
+        return Some(path.trim_start_matches('/'));
+    }
 
-        let rel = decode_path(rel);
-        let candidate = if rel.is_empty() {
-            dir.join("index.html")
-        } else {
-            dir.join(rel)
-        };
+    if path == prefix {
+        return Some("");
+    }
 
-        let Ok(canon_dir) = dir.canonicalize() else {
-            continue;
-        };
+    path.strip_prefix(prefix)
+        .filter(|rest| rest.starts_with('/'))
+        .map(|rest| rest.trim_start_matches('/'))
+}
 
-        let Ok(canon_file) = candidate.canonicalize() else {
-            continue;
-        };
+/**
+ * The mount that owns a path, preferring the longest matching prefix.
+ */
+fn match_static_mount<'a>(path: &str, mounts: &'a [StaticMount]) -> Option<&'a StaticMount> {
+    let mut best: Option<&StaticMount> = None;
 
-        if !canon_file.starts_with(&canon_dir) {
-            continue;
+    for mount in mounts {
+        if relative_in_mount(path, &mount.prefix).is_some()
+            && best.is_none_or(|current| mount.prefix.len() > current.prefix.len())
+        {
+            best = Some(mount);
         }
+    }
 
-        if canon_file.is_file() {
-            return Some(canon_file);
-        }
+    best
+}
 
-        // A directory serves its own `index.html` (nested SPA routes).
-        if canon_file.is_dir() {
-            if let Ok(index) = canon_file.join("index.html").canonicalize() {
-                if index.starts_with(&canon_dir) && index.is_file() {
-                    return Some(index);
-                }
-            }
+/**
+ * Resolves an exact file of a mount, or the `index.html` of a directory.
+ *
+ * The path is canonicalized and validated against the canonical root of the
+ * mount, so traversal attempts and symlinks pointing outside are rejected.
+ */
+fn resolve_mount_path(dir: &Path, decoded: &str) -> Option<PathBuf> {
+    let canon_dir = dir.canonicalize().ok()?;
+    let candidate = if decoded.is_empty() {
+        dir.join("index.html")
+    } else {
+        dir.join(decoded)
+    };
+
+    let canon = candidate.canonicalize().ok()?;
+
+    if !canon.starts_with(&canon_dir) {
+        return None;
+    }
+
+    if canon.is_file() {
+        return Some(canon);
+    }
+
+    if canon.is_dir() {
+        let index = canon.join("index.html").canonicalize().ok()?;
+
+        if index.starts_with(&canon_dir) && index.is_file() {
+            return Some(index);
         }
     }
 
     None
+}
+
+/**
+ * Resolves a file of a mount without falling back to the index of a directory.
+ */
+fn resolve_mount_file(dir: &Path, decoded: &str) -> Option<PathBuf> {
+    let canon_dir = dir.canonicalize().ok()?;
+    let candidate = if decoded.is_empty() {
+        dir.join("index.html")
+    } else {
+        dir.join(decoded)
+    };
+    let canon = candidate.canonicalize().ok()?;
+
+    if canon.starts_with(&canon_dir) && canon.is_file() {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
+/**
+ * Whether a redirect target is a safe absolute path of a single slash.
+ */
+fn is_safe_redirect_target(target: &str) -> bool {
+    target.starts_with('/')
+        && !target.starts_with("//")
+        && !target.bytes().any(|byte| {
+            byte == b'\\' || byte == b'#' || !(0x21..=0x7e).contains(&byte)
+        })
+}
+
+/**
+ * Builds the safe `Location` of the clean URL of an `.html` request.
+ *
+ * Returns `None` when the path is not canonicalizable or would produce an
+ * unsafe header value (protocol-relative paths, backslashes, control bytes).
+ */
+fn clean_redirect_location(path: &str, query: Option<&str>) -> Option<String> {
+    let target = if let Some(base) = path.strip_suffix("/index.html") {
+        if base.is_empty() {
+            "/"
+        } else {
+            base
+        }
+    } else {
+        let base = path.strip_suffix(".html")?;
+
+        if base.is_empty() {
+            return None;
+        }
+
+        base
+    };
+
+    if !is_safe_redirect_target(target) {
+        return None;
+    }
+
+    let mut location = target.to_string();
+
+    if let Some(query) = query {
+        if !query.is_empty() {
+            if !query.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+                return None;
+            }
+
+            location.push('?');
+            location.push_str(query);
+        }
+    }
+
+    Some(location)
+}
+
+/**
+ * Resolves a request against the mount that owns its path.
+ *
+ * Resolution order: clean URL redirect (`.html`/`index.html`), exact file or
+ * directory index, and finally `<path>.html` when clean URLs are enabled.
+ */
+fn resolve_static_request(
+    path: &str,
+    query: Option<&str>,
+    method: &str,
+    mounts: &[StaticMount],
+    clean_urls: bool,
+) -> Option<StaticResolution> {
+    let mount = match_static_mount(path, mounts)?;
+    let raw_relative = relative_in_mount(path, &mount.prefix)?;
+    let decoded = decode_path(raw_relative);
+
+    if decoded.contains('\0') {
+        return None;
+    }
+
+    let is_read = method == "GET" || method == "HEAD";
+    let clean = mount.clean_urls.unwrap_or(clean_urls);
+
+    if is_read && clean {
+        if let Some(location) = clean_redirect_location(path, query) {
+            if resolve_mount_file(&mount.dir, &decoded).is_some() {
+                return Some(StaticResolution::Redirect(location));
+            }
+        }
+    }
+
+    if let Some(file) = resolve_mount_path(&mount.dir, &decoded) {
+        return Some(StaticResolution::File(file));
+    }
+
+    if is_read && clean && !decoded.is_empty() && !decoded.ends_with('/') && !decoded.ends_with(".html")
+    {
+        let candidate = format!("{}.html", decoded);
+
+        if let Some(file) = resolve_mount_file(&mount.dir, &candidate) {
+            return Some(StaticResolution::File(file));
+        }
+    }
+
+    None
+}
+
+/**
+ * Builds the 301 response of a clean URL redirect, preserving the security and
+ * CORS headers of the server.
+ */
+fn clean_redirect_response(
+    location: &str,
+    cors: &CorsContext,
+    security_headers: &SecurityHeadersConfig,
+) -> Response<Full<Bytes>> {
+    let mut builder = Response::builder()
+        .status(StatusCode::MOVED_PERMANENTLY)
+        .header(LOCATION, location);
+
+    builder = cors.apply(builder);
+    builder = apply_security_headers(builder, security_headers);
+
+    builder
+        .body(Full::new(Bytes::new()))
+        .unwrap_or_else(|_| {
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        })
 }
 
 /**
@@ -1811,6 +1978,7 @@ pub struct ServerOptions {
     pub security: Arc<SecurityConfig>,
     pub proxy_routes: Arc<Vec<ProxyRoute>>,
     pub spa_fallback: Option<String>,
+    pub clean_urls: bool,
     pub cache_max_age: u32,
     pub cache_immutable_max_age: u32,
     pub static_config: StaticConfig,
@@ -1844,6 +2012,7 @@ pub async fn start_server(
     let security = options.security;
     let proxy_routes = options.proxy_routes;
     let spa_fallback = options.spa_fallback;
+    let clean_urls = options.clean_urls;
     let cache_max_age = options.cache_max_age;
     let cache_immutable_max_age = options.cache_immutable_max_age;
     let static_config = options.static_config;
@@ -1893,6 +2062,7 @@ pub async fn start_server(
             let limiter_ref = rate_limiter.clone();
             let proxy_ref = proxy_routes.clone();
             let spa_ref = spa_fallback.clone();
+            let clean_urls_ref = clean_urls;
             let static_config_ref = static_config.clone();
             let hooks_ref = hooks.clone();
             let sessions_ref = sessions.clone();
@@ -1910,6 +2080,7 @@ pub async fn start_server(
                     let interim_queue = interim_queue.clone();
                     let proxy_routes = proxy_ref.clone();
                     let spa_fallback = spa_ref.clone();
+                    let clean_urls = clean_urls_ref;
                     let static_config = static_config_ref.clone();
                     let hooks = hooks_ref.clone();
                     let sessions = sessions_ref.clone();
@@ -2262,6 +2433,7 @@ pub async fn start_server(
                             .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
                             .collect();
                         let content_type = headers.get("content-type").cloned().unwrap_or_default();
+                        let raw_query = req.uri().query().map(|value| value.to_string());
 
                         let (parts, incoming_body) = req.into_parts();
 
@@ -2299,38 +2471,58 @@ pub async fn start_server(
 
                                 // The static files are served before the proxy, so the built
                                 // assets take precedence over the development server.
-                                if (method == "GET" || method == "HEAD") && !static_routes.is_empty()
+                                let matched_mount = match_static_mount(&path, &static_routes);
+
+                                if (method == "GET" || method == "HEAD")
+                                    && matched_mount.is_some()
                                 {
-                                    if let Some(file_path) =
-                                        resolve_static_file(&path, &static_routes)
-                                    {
-                                        match build_static_response(
-                                            &file_path,
-                                            &path,
-                                            &parts.headers,
-                                            &cors,
-                                            &sec.headers,
-                                            StaticCachePolicy {
-                                                max_age: cache_max_age,
-                                                immutable_max_age: cache_immutable_max_age,
-                                            },
-                                            &static_config,
-                                        )
-                                        .await
-                                        {
-                                            StaticResponse::Found(response) => {
-                                                return Ok::<_, hyper::Error>(response);
-                                            }
-                                            StaticResponse::TooLarge => {
+                                    if let Some(resolution) = resolve_static_request(
+                                        &path,
+                                        raw_query.as_deref(),
+                                        &method,
+                                        &static_routes,
+                                        clean_urls,
+                                    ) {
+                                        match resolution {
+                                            StaticResolution::Redirect(location) => {
                                                 return Ok::<_, hyper::Error>(
-                                                    static_file_too_large_response(
-                                                        &path,
+                                                    clean_redirect_response(
+                                                        &location,
                                                         &cors,
                                                         &sec.headers,
                                                     ),
                                                 );
                                             }
-                                            StaticResponse::NotFound => {}
+                                            StaticResolution::File(file_path) => {
+                                                match build_static_response(
+                                                    &file_path,
+                                                    &path,
+                                                    &parts.headers,
+                                                    &cors,
+                                                    &sec.headers,
+                                                    StaticCachePolicy {
+                                                        max_age: cache_max_age,
+                                                        immutable_max_age: cache_immutable_max_age,
+                                                    },
+                                                    &static_config,
+                                                )
+                                                .await
+                                                {
+                                                    StaticResponse::Found(response) => {
+                                                        return Ok::<_, hyper::Error>(response);
+                                                    }
+                                                    StaticResponse::TooLarge => {
+                                                        return Ok::<_, hyper::Error>(
+                                                            static_file_too_large_response(
+                                                                &path,
+                                                                &cors,
+                                                                &sec.headers,
+                                                            ),
+                                                        );
+                                                    }
+                                                    StaticResponse::NotFound => {}
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -2361,7 +2553,19 @@ pub async fn start_server(
                                 }
 
                                 // Single page applications serve their entry point so the
-                                // router of the frontend can take over.
+                                // router of the frontend can take over. Each mount owns its
+                                // fallback: a path under a nested mount never falls into the
+                                // entry point of another mount.
+                                let spa_fallback = match matched_mount {
+                                    Some(mount) => match mount.spa.as_deref() {
+                                        Some("") => None,
+                                        Some(path) => Some(path.to_string()),
+                                        None if mount.prefix == "/" => spa_fallback,
+                                        None => None,
+                                    },
+                                    None => spa_fallback,
+                                };
+
                                 if let Some(fallback) = &spa_fallback {
                                     if method == "GET" || method == "HEAD" {
                                         let fallback_path = PathBuf::from(fallback);

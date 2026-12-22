@@ -6,6 +6,19 @@ import { Suite, request, postJson, startUpstream } from './helpers.js';
 const suite = new Suite('Extensions');
 const { serve, App, validateBody } = await import('../dist/index.js');
 
+const cleanDirs = [];
+
+function makeTree(files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rupress-tree-'));
+  cleanDirs.push(dir);
+
+  for (const [relative, content] of Object.entries(files)) {
+    writeFixture(dir, relative, content);
+  }
+
+  return dir;
+}
+
 function writeFixture(dir, relative, content) {
   const target = path.join(dir, relative);
   fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -552,6 +565,415 @@ await suite.test('An invalid TLS roots policy is rejected', async () => {
     'The invalid policy was accepted'
   );
 });
+
+suite.section('The clean URLs and the MIME types');
+
+const cleanDir = makeTree({
+  'index.html': 'HOME',
+  'about.html': 'ABOUT',
+  'page.html': 'PAGE',
+  'docs/index.html': 'DOCS',
+  'manifest.webmanifest': '{"name":"Rupress"}',
+  'captions.vtt': 'WEBVTT\n\n00:00.000 --> 00:01.000\nHello',
+  'stream.m3u8': '#EXTM3U\n#EXT-X-VERSION:3',
+  '.env': 'SECRET=1'
+});
+
+const defaultCleanServer = await serve(0, { static: cleanDir });
+
+await suite.test('Clean URLs are disabled by default', async () => {
+  const html = await request(`${defaultCleanServer.url}/about.html`);
+  suite.equal(html.status, 200, 'The HTML file was not served');
+  suite.equal(html.text, 'ABOUT', 'Unexpected body');
+
+  const clean = await request(`${defaultCleanServer.url}/about`);
+  suite.equal(clean.status, 404, 'The clean URL was served by default');
+});
+
+await defaultCleanServer.close(5000);
+
+const cleanServer = await serve(0, { static: cleanDir, cleanUrls: true, cors: true });
+
+await suite.test('An extensionless path serves the matching .html file', async () => {
+  const response = await request(`${cleanServer.url}/about`);
+  suite.equal(response.status, 200, 'Unexpected status');
+  suite.equal(response.text, 'ABOUT', 'Unexpected body');
+});
+
+await suite.test('An .html file redirects to its clean URL', async () => {
+  const response = await request(`${cleanServer.url}/about.html`);
+  suite.equal(response.status, 301, 'Unexpected status');
+  suite.equal(response.headers.get('location'), '/about', 'Unexpected location');
+  suite.equal(response.text, '', 'The redirect carries a body');
+});
+
+await suite.test('The query string is preserved by the redirect', async () => {
+  const response = await request(`${cleanServer.url}/about.html?ref=nav&x=1`);
+  suite.equal(response.status, 301, 'Unexpected status');
+  suite.equal(response.headers.get('location'), '/about?ref=nav&x=1', 'Unexpected location');
+});
+
+await suite.test('index.html redirects to the directory URL', async () => {
+  const root = await request(`${cleanServer.url}/index.html`);
+  suite.equal(root.status, 301, 'Unexpected status');
+  suite.equal(root.headers.get('location'), '/', 'Unexpected location');
+
+  const docs = await request(`${cleanServer.url}/docs/index.html`);
+  suite.equal(docs.status, 301, 'Unexpected status');
+  suite.equal(docs.headers.get('location'), '/docs', 'Unexpected location');
+
+  const directory = await request(`${cleanServer.url}/docs`);
+  suite.equal(directory.status, 200, 'Unexpected status');
+  suite.equal(directory.text, 'DOCS', 'Unexpected body');
+});
+
+await suite.test('A HEAD request receives the redirect without a body', async () => {
+  const response = await request(`${cleanServer.url}/about.html`, { method: 'HEAD' });
+  suite.equal(response.status, 301, 'Unexpected status');
+  suite.equal(response.headers.get('location'), '/about', 'Unexpected location');
+  suite.equal(response.text, '', 'The HEAD redirect carries a body');
+});
+
+await suite.test('Only existing files redirect and other methods keep the 404', async () => {
+  const missingHtml = await request(`${cleanServer.url}/missing.html`);
+  suite.equal(missingHtml.status, 404, 'A missing file redirected');
+  suite.equal(missingHtml.headers.get('location'), null, 'A missing file set a location');
+
+  const missing = await request(`${cleanServer.url}/missing`);
+  suite.equal(missing.status, 404, 'A missing clean URL answered');
+
+  const post = await request(`${cleanServer.url}/about.html`, { method: 'POST' });
+  suite.equal(post.status, 404, 'A POST request redirected');
+  suite.equal(post.headers.get('location'), null, 'A POST request set a location');
+});
+
+await suite.test('The redirects carry the CORS and security headers', async () => {
+  const response = await request(`${cleanServer.url}/about.html`, {
+    headers: { origin: 'https://client.test' }
+  });
+
+  suite.equal(response.status, 301, 'Unexpected status');
+  suite.equal(response.headers.get('location'), '/about', 'Unexpected location');
+  suite.equal(response.headers.get('access-control-allow-origin'), '*', 'CORS is missing');
+  suite.equal(response.headers.get('x-content-type-options'), 'nosniff', 'Security header is missing');
+  suite.equal(response.headers.get('x-frame-options'), 'SAMEORIGIN', 'Frame option is missing');
+});
+
+await suite.test('Clean URLs still protect the dotfiles and the traversal', async () => {
+  for (const pathname of ['/.env', '/%2eenv', '/..%2fsecret.html', '/%2e%2e/secret.html']) {
+    const response = await request(`${cleanServer.url}${pathname}`);
+    suite.equal(response.status, 404, `Unexpected status for ${pathname}`);
+    suite.assert(!response.text.includes('SECRET'), `The file leaked at ${pathname}`);
+  }
+});
+
+await suite.test('The manifest, captions and HLS playlist have MIME types', async () => {
+  const manifest = await request(`${cleanServer.url}/manifest.webmanifest`);
+  suite.equal(manifest.status, 200, 'Unexpected status for the manifest');
+  suite.equal(manifest.headers.get('content-type'), 'application/manifest+json', 'Unexpected manifest type');
+
+  const captions = await request(`${cleanServer.url}/captions.vtt`);
+  suite.equal(captions.status, 200, 'Unexpected status for the captions');
+  suite.equal(captions.headers.get('content-type'), 'text/vtt; charset=utf-8', 'Unexpected captions type');
+
+  const playlist = await request(`${cleanServer.url}/stream.m3u8`);
+  suite.equal(playlist.status, 200, 'Unexpected status for the playlist');
+  suite.equal(
+    playlist.headers.get('content-type'),
+    'application/vnd.apple.mpegurl',
+    'Unexpected playlist type'
+  );
+});
+
+await cleanServer.close(5000);
+
+await suite.test('The App enables clean URLs with cleanUrls()', async () => {
+  const app = new App();
+  const chained = app.static('/', cleanDir).cleanUrls(true);
+  suite.assert(chained === app, 'cleanUrls() did not return the instance');
+
+  const port = await app.listen(0, '127.0.0.1');
+
+  try {
+    const redirect = await request(`http://127.0.0.1:${port}/about.html`);
+    suite.equal(redirect.status, 301, 'Unexpected status');
+    suite.equal(redirect.headers.get('location'), '/about', 'Unexpected location');
+
+    const clean = await request(`http://127.0.0.1:${port}/about`);
+    suite.equal(clean.status, 200, 'Unexpected status');
+    suite.equal(clean.text, 'ABOUT', 'Unexpected body');
+  } finally {
+    await app.close(5000);
+  }
+});
+
+suite.section('The per-mount clean URLs');
+
+const perMountCleanDir = makeTree({
+  'root/index.html': 'ROOT INDEX',
+  'root/page.html': 'ROOT PAGE',
+  'app/index.html': 'APP INDEX',
+  'app/about.html': 'APP ABOUT',
+  'docs/index.html': 'DOCS INDEX',
+  'docs/guide.html': 'DOCS GUIDE'
+});
+
+const perMountClean = await serve(0, {
+  static: {
+    '/': path.join(perMountCleanDir, 'root'),
+    '/app': { dir: path.join(perMountCleanDir, 'app'), cleanUrls: true },
+    '/docs': { dir: path.join(perMountCleanDir, 'docs'), cleanUrls: false }
+  },
+  cleanUrls: true
+});
+
+await suite.test('A mount inherits the global clean URLs setting', async () => {
+  const redirect = await request(`${perMountClean.url}/page.html`);
+  suite.equal(redirect.status, 301, 'Unexpected status');
+  suite.equal(redirect.headers.get('location'), '/page', 'Unexpected location');
+
+  const page = await request(`${perMountClean.url}/page`);
+  suite.equal(page.status, 200, 'Unexpected status');
+  suite.equal(page.text, 'ROOT PAGE', 'Unexpected body');
+});
+
+await suite.test('A mount can enable clean URLs for its own paths', async () => {
+  const redirect = await request(`${perMountClean.url}/app/about.html`);
+  suite.equal(redirect.status, 301, 'Unexpected status');
+  suite.equal(redirect.headers.get('location'), '/app/about', 'Unexpected location');
+
+  const about = await request(`${perMountClean.url}/app/about`);
+  suite.equal(about.status, 200, 'Unexpected status');
+  suite.equal(about.text, 'APP ABOUT', 'Unexpected body');
+
+  const index = await request(`${perMountClean.url}/app/index.html`);
+  suite.equal(index.status, 301, 'Unexpected status');
+  suite.equal(index.headers.get('location'), '/app', 'Unexpected location');
+});
+
+await suite.test('A mount can disable clean URLs over a global true', async () => {
+  const html = await request(`${perMountClean.url}/docs/guide.html`);
+  suite.equal(html.status, 200, 'Unexpected status');
+  suite.equal(html.headers.get('location'), null, 'The disabled mount redirected');
+  suite.equal(html.text, 'DOCS GUIDE', 'Unexpected body');
+
+  const clean = await request(`${perMountClean.url}/docs/guide`);
+  suite.equal(clean.status, 404, 'The clean URL of the disabled mount was served');
+});
+
+await perMountClean.close(5000);
+
+suite.section('The static mounts');
+
+const mountsTree = makeTree({
+  'root/index.html': 'ROOT INDEX',
+  'root/apple': 'APPLE ROOT',
+  'root/asset.txt': 'ROOT ASSET',
+  'app/index.html': 'APP INDEX',
+  'app/page.html': 'APP PAGE',
+  'app/assets/app.js': 'APP ASSET',
+  'admin/index.html': 'ADMIN INDEX',
+  'docs/index.html': 'DOCS INDEX',
+  'docs/guide.html': 'DOCS GUIDE'
+});
+
+const mountedServer = await serve(0, {
+  static: {
+    '/app': path.join(mountsTree, 'app'),
+    '/app/admin': path.join(mountsTree, 'admin'),
+    'docs/': { dir: path.join(mountsTree, 'docs') },
+    '/': path.join(mountsTree, 'root')
+  },
+  spa: true
+});
+
+await suite.test('Each mount serves its files under its prefix', async () => {
+  const root = await request(`${mountedServer.url}/`);
+  suite.equal(root.status, 200, 'Unexpected root status');
+  suite.equal(root.text, 'ROOT INDEX', 'Unexpected root body');
+
+  const appIndex = await request(`${mountedServer.url}/app`);
+  suite.equal(appIndex.status, 200, 'Unexpected app status');
+  suite.equal(appIndex.text, 'APP INDEX', 'Unexpected app body');
+
+  const slash = await request(`${mountedServer.url}/app/`);
+  suite.equal(slash.status, 200, 'Unexpected trailing slash status');
+  suite.equal(slash.text, 'APP INDEX', 'Unexpected trailing slash body');
+
+  const page = await request(`${mountedServer.url}/app/page.html`);
+  suite.equal(page.status, 200, 'Unexpected page status');
+  suite.equal(page.text, 'APP PAGE', 'Unexpected page body');
+
+  const asset = await request(`${mountedServer.url}/app/assets/app.js`);
+  suite.equal(asset.status, 200, 'Unexpected asset status');
+  suite.equal(asset.text, 'APP ASSET', 'Unexpected asset body');
+
+  const docs = await request(`${mountedServer.url}/docs`);
+  suite.equal(docs.status, 200, 'The trailing slash of the prefix was not normalized');
+  suite.equal(docs.text, 'DOCS INDEX', 'Unexpected docs body');
+
+  const guide = await request(`${mountedServer.url}/docs/guide.html`);
+  suite.equal(guide.text, 'DOCS GUIDE', 'Unexpected guide body');
+});
+
+await suite.test('The longest matching prefix wins regardless of the order', async () => {
+  const admin = await request(`${mountedServer.url}/app/admin`);
+  suite.equal(admin.status, 200, 'Unexpected admin status');
+  suite.equal(admin.text, 'ADMIN INDEX', 'Unexpected admin body');
+
+  const adminSlash = await request(`${mountedServer.url}/app/admin/`);
+  suite.equal(adminSlash.text, 'ADMIN INDEX', 'Unexpected admin body with slash');
+});
+
+await suite.test('A prefix only matches on a segment boundary', async () => {
+  const apple = await request(`${mountedServer.url}/apple`);
+  suite.equal(apple.status, 200, 'Unexpected apple status');
+  suite.equal(apple.text, 'APPLE ROOT', 'The /app mount captured a sibling path');
+
+  const appxyz = await request(`${mountedServer.url}/appxyz`);
+  suite.equal(appxyz.status, 200, 'Unexpected appxyz status');
+  suite.equal(appxyz.text, 'ROOT INDEX', 'The root SPA did not answer appxyz');
+});
+
+await suite.test('A nested mount without spa does not fall into another SPA', async () => {
+  for (const pathname of ['/app/missing', '/app/admin/missing', '/docs/missing']) {
+    const response = await request(`${mountedServer.url}${pathname}`);
+    suite.equal(response.status, 404, `Unexpected status for ${pathname}`);
+    suite.assert(!response.text.includes('INDEX'), `Another entry point answered ${pathname}`);
+  }
+
+  const rootMissing = await request(`${mountedServer.url}/missing`);
+  suite.equal(rootMissing.status, 200, 'The global SPA did not answer');
+  suite.equal(rootMissing.text, 'ROOT INDEX', 'Unexpected SPA body');
+});
+
+await mountedServer.close(5000);
+
+const explicitSpaTree = makeTree({
+  'root/index.html': 'ROOT SPA',
+  'app/index.html': 'APP SPA',
+  'app/client.html': 'APP CLIENT',
+  'app/plain.html': 'APP PLAIN',
+  'docs/index.html': 'DOCS SPA',
+  'custom/index.html': 'CUSTOM INDEX',
+  'custom/shell.html': 'CUSTOM SHELL'
+});
+
+const explicitSpaServer = await serve(0, {
+  static: {
+    '/': { dir: path.join(explicitSpaTree, 'root'), spa: true },
+    '/app': { dir: path.join(explicitSpaTree, 'app'), spa: true },
+    '/docs': { dir: path.join(explicitSpaTree, 'docs'), spa: false },
+    '/custom': { dir: path.join(explicitSpaTree, 'custom'), spa: 'shell.html' }
+  }
+});
+
+await suite.test('Each mount has its own SPA entry point', async () => {
+  const root = await request(`${explicitSpaServer.url}/unknown`);
+  suite.equal(root.status, 200, 'Unexpected root SPA status');
+  suite.equal(root.text, 'ROOT SPA', 'Unexpected root SPA body');
+
+  const app = await request(`${explicitSpaServer.url}/app/unknown/route`);
+  suite.equal(app.status, 200, 'Unexpected app SPA status');
+  suite.equal(app.text, 'APP SPA', 'Unexpected app SPA body');
+
+  const other = await request(`${explicitSpaServer.url}/other`);
+  suite.equal(other.text, 'ROOT SPA', 'An unmounted path did not reach the root SPA');
+});
+
+await suite.test('A mount can disable the SPA fallback', async () => {
+  const response = await request(`${explicitSpaServer.url}/docs/unknown`);
+  suite.equal(response.status, 404, 'The disabled mount served an entry point');
+  suite.assert(!response.text.includes('DOCS SPA'), 'The docs entry point answered');
+});
+
+await suite.test('A mount can serve a custom SPA entry point', async () => {
+  const response = await request(`${explicitSpaServer.url}/custom/client/route`);
+  suite.equal(response.status, 200, 'Unexpected status');
+  suite.equal(response.text, 'CUSTOM SHELL', 'Unexpected custom entry point');
+});
+
+await suite.test('The root mount can disable the global SPA fallback', async () => {
+  const server = await serve(0, {
+    static: {
+      '/': { dir: path.join(explicitSpaTree, 'root'), spa: false },
+      '/app': { dir: path.join(explicitSpaTree, 'app'), spa: true }
+    },
+    spa: true
+  });
+
+  try {
+    const rootMissing = await request(`${server.url}/missing`);
+    suite.equal(rootMissing.status, 404, 'The disabled root served the global SPA');
+
+    const appMissing = await request(`${server.url}/app/missing`);
+    suite.equal(appMissing.status, 200, 'The app mount did not serve its SPA');
+    suite.equal(appMissing.text, 'APP SPA', 'Unexpected app SPA body');
+  } finally {
+    await server.close(5000);
+  }
+});
+
+await explicitSpaServer.close(5000);
+
+await suite.test('The App registers mounts with their own options', async () => {
+  const app = new App();
+  app.static('/', path.join(explicitSpaTree, 'root'), { spa: false });
+  app.static('/app', path.join(explicitSpaTree, 'app'), { spa: true, cleanUrls: true });
+
+  const port = await app.listen(0, '127.0.0.1');
+
+  try {
+    const missing = await request(`http://127.0.0.1:${port}/missing`);
+    suite.equal(missing.status, 404, 'The root mount served a fallback');
+
+    const appMissing = await request(`http://127.0.0.1:${port}/app/missing`);
+    suite.equal(appMissing.status, 200, 'The app mount did not serve its SPA');
+    suite.equal(appMissing.text, 'APP SPA', 'Unexpected app SPA body');
+
+    const clean = await request(`http://127.0.0.1:${port}/app/plain`);
+    suite.equal(clean.status, 200, 'The mount clean URL was not served');
+    suite.equal(clean.text, 'APP PLAIN', 'Unexpected clean URL body');
+
+    const redirect = await request(`http://127.0.0.1:${port}/app/plain.html`);
+    suite.equal(redirect.status, 301, 'Unexpected redirect status');
+    suite.equal(redirect.headers.get('location'), '/app/plain', 'Unexpected redirect location');
+  } finally {
+    await app.close(5000);
+  }
+});
+
+await suite.test('The static files take precedence over the proxy and the proxy over the SPA', async () => {
+  const upstream = await startUpstream((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ upstream: req.url }));
+  });
+
+  const mixed = await serve(0, {
+    static: {
+      '/app': { dir: path.join(mountsTree, 'app'), spa: true },
+      '/': path.join(mountsTree, 'root')
+    },
+    proxy: { '/app': upstream.origin }
+  });
+
+  try {
+    const file = await request(`${mixed.url}/app/page.html`);
+    suite.equal(file.status, 200, 'Unexpected file status');
+    suite.equal(file.text, 'APP PAGE', 'The proxy answered instead of the static file');
+
+    const proxied = await request(`${mixed.url}/app/missing`);
+    suite.equal(proxied.status, 200, 'Unexpected proxy status');
+    suite.equal(proxied.json.upstream, '/app/missing', 'The proxy did not answer before the SPA');
+  } finally {
+    await mixed.close(5000);
+    await upstream.close();
+  }
+});
+
+for (const dir of cleanDirs) {
+  fs.rmSync(dir, { recursive: true, force: true });
+}
 
 fs.rmSync(staticDir, { recursive: true, force: true });
 

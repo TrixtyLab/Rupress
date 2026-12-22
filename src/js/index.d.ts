@@ -865,6 +865,25 @@ export interface StaticCompressionOptions {
 }
 
 /**
+ * Options of a static directory served under a URL prefix.
+ */
+export interface StaticMountOptions {
+  /** Directory whose files are served under the prefix. */
+  dir: string;
+  /**
+   * Serves this entry point when no route or file matches under the prefix.
+   * `true` uses `<dir>/index.html`; a string is resolved relative to `dir` and
+   * cannot escape it. The root mount inherits the global `spa` when omitted.
+   */
+  spa?: boolean | string;
+  /**
+   * Clean URLs for this mount (redirect `.html` and serve extensionless
+   * `.html` files). Inherits the global `cleanUrls` when omitted.
+   */
+  cleanUrls?: boolean;
+}
+
+/**
  * Limits and delivery options of the static file handler.
  */
 export interface StaticOptions {
@@ -1048,13 +1067,22 @@ export interface ServerSchema {
   port?: number;
   host?: string;
   cors?: boolean | CorsOptions;
-  static?: string | Record<string, string>;
+  /**
+   * A directory served from `/`, or a map of URL prefixes to directories.
+   * An entry can be a path or an object with `dir`, `spa` and `cleanUrls`.
+   */
+  static?: string | Record<string, string | StaticMountOptions>;
   staticOptions?: StaticOptions;
   /**
    * Serves the entry point when no route matches (single page applications).
    * `true` uses the `index.html` of the root static directory.
    */
   spa?: boolean | string;
+  /**
+   * Redirects `.html`/`index.html` requests to their clean URL and serves
+   * extensionless `.html` files. Disabled by default in the API.
+   */
+  cleanUrls?: boolean;
   cache?: CacheOptions;
   proxy?: ProxyRoutes;
   security?: SecurityOptions;
@@ -1097,9 +1125,11 @@ export class App {
   head(path: string, handler: RouteHandler, options?: RouteOptions): this;
   options(path: string, handler: RouteHandler, options?: RouteOptions): this;
   all(path: string, handler: RouteHandler, options?: RouteOptions): this;
-  static(prefix: string, dir: string): this;
+  static(prefix: string, dir: string, options?: Omit<StaticMountOptions, 'dir'>): this;
   /** Serves the entry point of a single page application. */
   spa(value?: boolean | string): this;
+  /** Enables or disables clean URLs on the static files. */
+  cleanUrls(enabled?: boolean): this;
   cache(options: CacheOptions): this;
   staticOptions(options: StaticOptions): this;
   proxy(routes: ProxyRoutes): this;

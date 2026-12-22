@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { Suite, request } from './helpers.js';
 
 const suite = new Suite('Configuration');
-const { serve } = await import('../dist/index.js');
+const { serve, App } = await import('../dist/index.js');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 suite.section('The port');
@@ -189,6 +189,110 @@ await suite.test('The SPA fallback needs a static directory', async () => {
   );
 });
 
+await suite.test('Duplicate normalized static mount prefixes are rejected', async () => {
+  await suite.throws(
+    () => serve(0, { static: { '/app': root, 'app/': root } }),
+    TypeError,
+    'The duplicated mount was accepted'
+  );
+});
+
+await suite.test('Invalid static mount prefixes are rejected', async () => {
+  const prefixes = ['', '?x', '/app?x', '/app#x', '/a\\b', '/a\u0000b', '/a//b', '/a/./b', '/a/../b'];
+
+  for (const prefix of prefixes) {
+    await suite.throws(
+      () => serve(0, { static: { [prefix]: root } }),
+      TypeError,
+      `The prefix "${prefix}" was accepted`
+    );
+  }
+});
+
+await suite.test('Invalid static mount options are rejected', async () => {
+  const cases = [
+    { '/app': 42 },
+    { '/app': { dir: '' } },
+    { '/app': { dir: root, unknown: true } },
+    { '/app': { dir: root, cleanUrls: 'yes' } },
+    { '/app': { dir: root, spa: '' } },
+    { '/app': { dir: root, spa: 42 } },
+    { '/app': { dir: root, spa: '.' } },
+    { '/app': { dir: root, spa: '/index.html' } },
+    { '/app': { dir: root, spa: '../escape.html' } },
+    { '/app': { dir: root, spa: 'nested/../../escape.html' } },
+    { '/app': { dir: root, spa: 'C:\\escape.html' } }
+  ];
+
+  for (const value of cases) {
+    await suite.throws(
+      () => serve(0, { static: value }),
+      TypeError,
+      `The mount ${JSON.stringify(value)} was accepted`
+    );
+  }
+});
+
+await suite.test('A missing directory of a static mount is rejected', async () => {
+  await suite.throws(
+    () => serve(0, { static: { '/app': './this-directory-does-not-exist' } }),
+    Error,
+    'The missing directory was accepted'
+  );
+});
+
+await suite.test('An invalid static option is rejected', async () => {
+  await suite.throws(
+    () => serve(0, { static: ['not-a-directory'] }),
+    TypeError,
+    'The invalid static option was accepted'
+  );
+});
+
+await suite.test('An invalid cleanUrls option is rejected', async () => {
+  await suite.throws(
+    () => serve(0, { cleanUrls: 'yes' }),
+    TypeError,
+    'The invalid cleanUrls option was accepted'
+  );
+});
+
+await suite.test('The App rejects invalid static mounts and clean URLs', async () => {
+  const app = new App();
+  app.static('/app', root);
+
+  await suite.throws(
+    () => app.static('app/', root),
+    TypeError,
+    'The duplicated normalized mount was accepted'
+  );
+  await suite.throws(
+    () => app.static('/other', root, { spa: '../escape.html' }),
+    TypeError,
+    'The escaping SPA path was accepted'
+  );
+  await suite.throws(
+    () => app.static('/other', root, { cleanUrls: 'yes' }),
+    TypeError,
+    'The invalid cleanUrls option was accepted'
+  );
+  await suite.throws(
+    () => app.static('/other', root, { unknown: true }),
+    TypeError,
+    'The unknown mount option was accepted'
+  );
+  await suite.throws(
+    () => app.static('/bad?prefix', root),
+    TypeError,
+    'The invalid prefix was accepted'
+  );
+  await suite.throws(
+    () => app.cleanUrls('yes'),
+    TypeError,
+    'The invalid App cleanUrls option was accepted'
+  );
+});
+
 suite.section('The proxy');
 
 await suite.test('An invalid upstream URL is rejected', async () => {
@@ -294,7 +398,7 @@ suite.section('The documentation');
 
 const docFiles = ['README.md', 'doc/README.md', 'doc/api.md', 'doc/frontend.md', 'doc/security.md',
   'doc/validation.md', 'doc/authentication.md', 'doc/http-statuses.md', 'doc/architecture.md',
-  'doc/development.md', 'doc/getting-started.md', 'doc/limitations.md'];
+  'doc/development.md', 'doc/getting-started.md', 'doc/limitations.md', 'doc/cli.md'];
 
 await suite.test('Every document exists', () => {
   for (const file of docFiles) {
