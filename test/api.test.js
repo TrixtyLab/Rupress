@@ -87,7 +87,7 @@ suite.section('The App class');
 
 const METHODS = [
   'get', 'post', 'put', 'delete', 'patch', 'head', 'options', 'all', 'group',
-  'static', 'cors', 'security', 'handleSignals', 'listen'
+  'static', 'cleanUrls', 'cors', 'security', 'handleSignals', 'listen'
 ];
 
 const app = new api.App();
@@ -165,9 +165,20 @@ await suite.test('The entry points are declared', () => {
 });
 
 await suite.test('The published files include everything needed', () => {
-  for (const entry of ['index.js', 'dist', 'README.md', 'LICENSE.md']) {
+  for (const entry of ['index.js', 'bin', 'dist', 'README.md', 'LICENSE.md']) {
     suite.assert(packageJson.files.includes(entry), `The file "${entry}" is not published`);
   }
+});
+
+await suite.test('The CLI entry point is declared and executable', () => {
+  suite.equal(packageJson.bin?.rupress, './bin/rupress.js', 'Unexpected bin entry');
+
+  const cliPath = path.join(root, 'bin', 'rupress.js');
+  suite.assert(fs.existsSync(cliPath), 'The CLI entry point is missing');
+  suite.assert(
+    fs.readFileSync(cliPath, 'utf8').startsWith('#!/usr/bin/env node'),
+    'The CLI entry point has no shebang'
+  );
 });
 
 await suite.test('The license matches the file of the project', () => {
@@ -199,6 +210,7 @@ function nativeBindingName() {
 const REQUIRED = [
   nativeBindingName(),
   'index.js',
+  'cli.js',
   'http.js',
   'errors.js',
   'validation.js',
@@ -226,12 +238,20 @@ for (const declaration of [
   'RequestContext', 'ServerSchema', 'ServerInstance', 'SecurityOptions', 'AuthOptions',
   'TlsOptions', 'FieldsSchema', 'FieldOptions', 'RouteAuth', 'AuthUser', 'CacheOptions',
   'ProxyRoutes', 'HttpStatusMeta', 'JwtOptions', 'JwtPublicKey', 'JwtJwk', 'JwtKey',
-  'SecurityHeadersOptions', 'StaticOptions', 'StaticCompressionOptions', 'GroupOptions',
-  'GroupRoutes'
+  'SecurityHeadersOptions', 'StaticOptions', 'StaticCompressionOptions', 'StaticMountOptions',
+  'GroupOptions', 'GroupRoutes'
 ]) {
   await suite.test(`The type "${declaration}" is declared`, () => {
     suite.assert(declarations.includes(declaration), `The type "${declaration}" is missing`);
   });
 }
+
+await suite.test('The declarations include cleanUrls and the mount options', () => {
+  suite.assert(declarations.includes('cleanUrls'), 'The cleanUrls declaration is missing');
+  suite.assert(
+    declarations.includes('spa?: boolean | string'),
+    'The mount spa option is missing'
+  );
+});
 
 suite.finish();

@@ -22,6 +22,7 @@ Rupress moves the network layer to Rust and keeps the application layer in JavaS
 - **Complete HTTP**: 62 status codes across the five categories, typed classes, response helpers and true interim (`1xx`) responses.
 - **Authentication and sessions**: static API keys and JWT (`HS256`, `RS256`, `ES256`) verified in Rust, optional database-backed `provider` / `resolveUser` hooks, server-side sessions with cookies and automatic CSRF protection.
 - **Frontend ready**: static files with hash-aware caching and precompression, SPA fallback, Vite dev-server proxy, WebSocket tunnelling and HTTPS upstreams.
+- **Command line**: the `rupress` CLI serves built Vite, React, Next, Nuxt, Astro and SvelteKit static output with clean URLs, compression and JSON config.
 - **Typed**: TypeScript declarations for the server, routes, context, sessions and status system ship with the package.
 
 ## Requirements
@@ -92,6 +93,27 @@ curl http://127.0.0.1:3000/users/42
 
 The object passed to `serve()` mixes **options** (`cors`, `static`, `security`, ...) and **routes** (`"METHOD /path"` keys). `serve()` resolves once the socket is bound and returns `{ port, host, url, native, close }`. Use `port: 0` to let the operating system choose a free port and `host: '0.0.0.0'` to accept connections from outside the machine.
 
+## Command line
+
+Serve a production build without writing a server entry point:
+
+```bash
+npm install -g @trixtylab/rupress   # or: pnpm add -g @trixtylab/rupress
+rupress ./dist                      # clean URLs and compression enabled by default
+rupress ./dist -s                   # single page app: unknown routes serve index.html
+rupress ./dist --mount /docs=./docs/build
+```
+
+Without installing globally, use `npx @trixtylab/rupress ./dist` (or
+`pnpm dlx @trixtylab/rupress ./dist`). Inside a project that depends on the package,
+`npx @trixtylab/rupress ./dist` and `pnpm exec rupress ./dist` resolve the local `rupress` binary.
+
+The CLI is a thin JavaScript wrapper around `serve()`. It reads an optional JSON
+configuration file (`.rupressrc.json` or `-c`), never runs JavaScript configuration, and
+supports static mounts, a proxy for development servers, CORS, cache and security options.
+See the [CLI guide](https://github.com/TrixtyLab/Rupress/blob/master/doc/cli.md) for the
+flags, framework recipes and configuration reference.
+
 ## Documentation
 
 The full documentation lives in [`doc/`](https://github.com/TrixtyLab/Rupress/blob/master/doc/README.md):
@@ -103,7 +125,8 @@ The full documentation lives in [`doc/`](https://github.com/TrixtyLab/Rupress/bl
 | [HTTP statuses](https://github.com/TrixtyLab/Rupress/blob/master/doc/http-statuses.md)       | The five categories, the complete registry, response classes and helpers.                                     |
 | [Declarative validation](https://github.com/TrixtyLab/Rupress/blob/master/doc/validation.md) | `fields`, `query` and `params`: types, constraints, coercion, arrays and custom errors.                       |
 | [Authentication](https://github.com/TrixtyLab/Rupress/blob/master/doc/authentication.md)     | API keys, JWT (`HS256`, `RS256`, `ES256`), database hooks, sessions as identity source and route permissions. |
-| [React, Vite and SPAs](https://github.com/TrixtyLab/Rupress/blob/master/doc/frontend.md)     | Static files, SPA fallback, caching, compression, proxy, WebSocket tunnel and HTTPS upstreams.                |
+| [React, Vite and SPAs](https://github.com/TrixtyLab/Rupress/blob/master/doc/frontend.md)     | Static files, SPA fallback, mounts, clean URLs, caching, compression, proxy and WebSocket tunnel.             |
+| [CLI](https://github.com/TrixtyLab/Rupress/blob/master/doc/cli.md)                           | `rupress` command, flags, JSON config, ports, mounts and framework build recipes.                             |
 | [Security](https://github.com/TrixtyLab/Rupress/blob/master/doc/security.md)                 | Protections and defaults: limits, IP rules, trusted proxies, sessions, cookies, CSRF, multipart and hooks.    |
 | [Architecture](https://github.com/TrixtyLab/Rupress/blob/master/doc/architecture.md)         | The Rust/JavaScript split, request flow, hook bridge and build pipeline.                                      |
 | [Development](https://github.com/TrixtyLab/Rupress/blob/master/doc/development.md)           | Building, cross-compilation, test suites, checks and publishing.                                              |
@@ -114,7 +137,7 @@ The full documentation lives in [`doc/`](https://github.com/TrixtyLab/Rupress/bl
 ```bash
 pnpm install
 pnpm build      # compile the native addon in debug mode and assemble dist/
-pnpm test       # run all 12 suites
+pnpm test       # run all 13 suites
 pnpm dev        # start the example server
 ```
 

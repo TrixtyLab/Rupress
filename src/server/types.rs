@@ -310,6 +310,19 @@ pub struct JsStaticOptions {
 }
 
 /**
+ * Options of one static mount exposed to JavaScript.
+ *
+ * `spa` is the already resolved entry point file. An empty string explicitly
+ * disables the fallback; `None` inherits the global fallback on the root mount.
+ */
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct JsStaticMountOptions {
+    pub spa: Option<String>,
+    pub clean_urls: Option<bool>,
+}
+
+/**
  * Outcome of a graceful shutdown.
  */
 #[napi(object)]

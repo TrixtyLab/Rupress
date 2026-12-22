@@ -1218,6 +1218,7 @@ const RESERVED_SCHEMA_KEYS = new Set([
   'static',
   'staticOptions',
   'spa',
+  'cleanUrls',
   'cache',
   'proxy',
   'cors',
@@ -1367,6 +1368,165 @@ function validateStaticDirectory(directory) {
     }
     throw new Error(`Static directory is not accessible: ${directory}`);
   }
+}
+
+/**
+ * Normalizes and validates the prefix of a static mount.
+ *
+ * The prefix always starts with `/`, has no trailing slash (except `/`) and
+ * rejects query strings, fragments, backslashes, control characters, empty
+ * segments and traversal components.
+ */
+function normalizeStaticPrefix(prefix) {
+  if (typeof prefix !== 'string' || prefix.length === 0) {
+    throw new TypeError('Invalid static prefix: expected a non-empty string.');
+  }
+
+  if (
+    prefix.includes('?') ||
+    prefix.includes('#') ||
+    prefix.includes('\\') ||
+    /[\u0000-\u001f\u007f]/.test(prefix)
+  ) {
+    throw new TypeError(
+      `Invalid static prefix "${prefix}": it cannot contain "?", "#", "\\" or control characters.`
+    );
+  }
+
+  let normalized = prefix.startsWith('/') ? prefix : `/${prefix}`;
+
+  while (normalized.length > 1 && normalized.endsWith('/')) {
+    normalized = normalized.slice(0, -1);
+  }
+
+  if (normalized === '/') {
+    return normalized;
+  }
+
+  for (const segment of normalized.split('/').slice(1)) {
+    if (segment === '') {
+      throw new TypeError(`Invalid static prefix "${prefix}": it cannot contain empty segments.`);
+    }
+    if (segment === '.' || segment === '..') {
+      throw new TypeError(
+        `Invalid static prefix "${prefix}": it cannot contain "." or ".." segments.`
+      );
+    }
+  }
+
+  return normalized;
+}
+
+/**
+ * Resolves the SPA entry point of a mount.
+ *
+ * `undefined` inherits the global fallback on the root mount, `false` disables
+ * it (represented as an empty string for the native layer) and a string is
+ * resolved relative to the mount without escaping its directory.
+ */
+function resolveMountSpa(prefix, dir, spa) {
+  if (spa === undefined || spa === null) {
+    return undefined;
+  }
+
+  if (spa === true) {
+    return path.join(dir, 'index.html');
+  }
+
+  if (spa === false) {
+    return '';
+  }
+
+  if (typeof spa !== 'string' || spa.length === 0) {
+    throw new TypeError(
+      `Invalid "static" mount "${prefix}": "spa" must be a boolean or a non-empty relative path.`
+    );
+  }
+
+  if (
+    path.isAbsolute(spa) ||
+    spa.startsWith('/') ||
+    spa.startsWith('\\') ||
+    /^[A-Za-z]:/.test(spa) ||
+    spa.includes('\\') ||
+    spa.includes('\0')
+  ) {
+    throw new TypeError(
+      `Invalid "static" mount "${prefix}": "spa" must be a relative path inside the mount directory.`
+    );
+  }
+
+  const base = path.resolve(dir);
+  const resolved = path.resolve(base, spa);
+
+  if (resolved === base || !resolved.startsWith(base.endsWith(path.sep) ? base : `${base}${path.sep}`)) {
+    throw new TypeError(
+      `Invalid "static" mount "${prefix}": "spa" must stay inside the mount directory.`
+    );
+  }
+
+  return resolved;
+}
+
+/**
+ * Validates and normalizes one entry of the `static` mount map.
+ */
+function normalizeStaticMount(rawPrefix, value, seen) {
+  const prefix = normalizeStaticPrefix(rawPrefix);
+
+  if (seen) {
+    if (seen.has(prefix)) {
+      throw new TypeError(`Duplicate static mount prefix "${prefix}".`);
+    }
+    seen.add(prefix);
+  }
+
+  let dir;
+  let spaOption;
+  let cleanUrls;
+
+  if (typeof value === 'string') {
+    dir = value;
+  } else if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const allowed = new Set(['dir', 'spa', 'cleanUrls']);
+
+    for (const name of Object.keys(value)) {
+      if (!allowed.has(name)) {
+        throw new TypeError(
+          `Invalid "static" mount "${prefix}": unknown option "${name}".`
+        );
+      }
+    }
+
+    if (typeof value.dir !== 'string' || value.dir.length === 0) {
+      throw new TypeError(
+        `Invalid "static" mount "${prefix}": "dir" must be a non-empty string.`
+      );
+    }
+
+    dir = value.dir;
+    spaOption = value.spa;
+    cleanUrls = value.cleanUrls;
+
+    if (cleanUrls !== undefined && typeof cleanUrls !== 'boolean') {
+      throw new TypeError(
+        `Invalid "static" mount "${prefix}": "cleanUrls" must be a boolean.`
+      );
+    }
+  } else {
+    throw new TypeError(
+      `Invalid "static" mount "${prefix}": expected a directory path or an object with "dir".`
+    );
+  }
+
+  validateStaticDirectory(dir);
+
+  return {
+    prefix,
+    dir,
+    spa: resolveMountSpa(prefix, dir, spaOption),
+    cleanUrls
+  };
 }
 
 /**
@@ -3026,19 +3186,51 @@ export async function serve(optionsOrPort, maybeSchema) {
     nativeApp.setStaticOptions(staticOptions);
   }
 
+  if (schema.cleanUrls !== undefined && typeof schema.cleanUrls !== 'boolean') {
+    throw new TypeError('Invalid "cleanUrls": expected a boolean.');
+  }
+  nativeApp.setCleanUrls(schema.cleanUrls === true);
+
+  const staticMounts = [];
+
   if (schema.static) {
     if (typeof schema.static === 'string') {
       // A single directory is served from the root of the server.
       validateStaticDirectory(schema.static);
-      nativeApp.addStatic('/', schema.static);
-      staticRoots.push({ prefix: '/', dir: schema.static });
-    } else if (typeof schema.static === 'object' && schema.static !== null) {
-      for (const [prefix, dir] of Object.entries(schema.static)) {
-        validateStaticDirectory(String(dir));
-        nativeApp.addStatic(prefix, String(dir));
-        staticRoots.push({ prefix, dir: String(dir) });
+      staticMounts.push({ prefix: '/', dir: schema.static, spa: undefined, cleanUrls: undefined });
+    } else if (
+      typeof schema.static === 'object' &&
+      schema.static !== null &&
+      !Array.isArray(schema.static)
+    ) {
+      const seenPrefixes = new Set();
+
+      for (const [prefix, value] of Object.entries(schema.static)) {
+        staticMounts.push(normalizeStaticMount(prefix, value, seenPrefixes));
       }
+    } else {
+      throw new TypeError(
+        'Invalid "static": expected a directory path or an object mapping prefixes to directories.'
+      );
     }
+  }
+
+  for (const mount of staticMounts) {
+    const options = {};
+
+    if (mount.spa !== undefined) {
+      options.spa = mount.spa;
+    }
+    if (mount.cleanUrls !== undefined) {
+      options.cleanUrls = mount.cleanUrls;
+    }
+
+    nativeApp.addStatic(
+      mount.prefix,
+      mount.dir,
+      Object.keys(options).length > 0 ? options : undefined
+    );
+    staticRoots.push({ prefix: mount.prefix, dir: mount.dir });
   }
 
   // Single page applications: the unmatched paths serve the entry point so the
@@ -3380,10 +3572,77 @@ export class App {
     return this;
   }
 
-  static(prefix, dir) {
+  static(prefix, dir, options) {
+    const normalizedPrefix = normalizeStaticPrefix(prefix);
+
+    if (this._staticRoots.some((entry) => entry.prefix === normalizedPrefix)) {
+      throw new TypeError(
+        `A static mount for the prefix "${normalizedPrefix}" is already registered.`
+      );
+    }
+
+    if (typeof dir !== 'string' || dir.length === 0) {
+      throw new TypeError('Invalid "static" directory: expected a non-empty string.');
+    }
+
     validateStaticDirectory(dir);
-    this._native.addStatic(prefix, dir);
-    this._staticRoots.push({ prefix, dir });
+
+    let spa;
+    let cleanUrls;
+
+    if (options !== undefined && options !== null) {
+      if (typeof options !== 'object' || Array.isArray(options)) {
+        throw new TypeError('Invalid "static" options: expected an object.');
+      }
+
+      const allowed = new Set(['spa', 'cleanUrls']);
+
+      for (const name of Object.keys(options)) {
+        if (!allowed.has(name)) {
+          throw new TypeError(`Invalid "static" options: unknown option "${name}".`);
+        }
+      }
+
+      spa = resolveMountSpa(normalizedPrefix, dir, options.spa);
+
+      if (options.cleanUrls !== undefined && typeof options.cleanUrls !== 'boolean') {
+        throw new TypeError('Invalid "static" options: "cleanUrls" must be a boolean.');
+      }
+
+      cleanUrls = options.cleanUrls;
+    }
+
+    const nativeOptions = {};
+
+    if (spa !== undefined) {
+      nativeOptions.spa = spa;
+    }
+    if (cleanUrls !== undefined) {
+      nativeOptions.cleanUrls = cleanUrls;
+    }
+
+    this._native.addStatic(
+      normalizedPrefix,
+      dir,
+      Object.keys(nativeOptions).length > 0 ? nativeOptions : undefined
+    );
+    this._staticRoots.push({ prefix: normalizedPrefix, dir });
+    return this;
+  }
+
+  /**
+   * Enables or disables clean URLs (redirect `.html` and serve extensionless
+   * `.html` files). Disabled by default.
+   *
+   * @param {boolean} [enabled] Whether clean URLs are enabled.
+   * @returns {App} This application.
+   */
+  cleanUrls(enabled = true) {
+    if (typeof enabled !== 'boolean') {
+      throw new TypeError('Invalid "cleanUrls": expected a boolean.');
+    }
+
+    this._native.setCleanUrls(enabled);
     return this;
   }
 

@@ -17,6 +17,7 @@ limiter are fixed.
 | **Path traversal** | The decoded path is checked before the static files, the proxy and the SPA; the static files are also resolved with canonical paths validated against the root directory. | Enabled |
 | **Hidden files** | The decoded components starting with `.` are not served by the static files, the proxy or the SPA (`.env`, `.git`, `%2eenv`…). Without a `notFound` hook they answer `404`; the hook still runs for them. | Enabled |
 | **Static file size** | The files bigger than the limit are rejected with `413` instead of exhausting the memory. | 32 MB (`staticOptions.maxBytes`) |
+| **Clean URL redirects** | `.html` files redirect on `GET`/`HEAD` only when the file exists; `Location` is a safe single-slash path, dotfiles and traversal never redirect, and the response carries the CORS and security headers. | When `cleanUrls` is enabled |
 | **Header injection** | The names are normalized to lowercase and the values with control characters are discarded. | Enabled |
 | **Response integrity** | The statuses are validated (only 100–599) and every error uses the same JSON envelope. | Enabled |
 | **Memory** | The queue of dispatches towards the event loop is bounded and the pending requests are always released. | Enabled |
@@ -257,6 +258,14 @@ HTTP/1.1 431 Request Header Fields Too Large
 - A directory serves its own `index.html` (nested `index.html` included).
 - The files bigger than the limit are rejected with `413`; the default is 32 MB and
   `staticOptions.maxBytes` changes it.
+- **Clean URL redirects** are built only from an existing `.html` file inside the mount and
+  apply only to `GET` and `HEAD`. The `Location` value must be a single-slash absolute path:
+  protocol-relative targets (`//`), backslashes, `#`, control characters and non-ASCII bytes are
+  never emitted, and an unsafe query string cancels the redirect. Dotfiles and traversal paths
+  never redirect, and the `301` response carries the configured CORS and security headers.
+- Each static mount validates its paths against its own canonical directory, and the longest
+  matching prefix on a segment boundary owns the request. A mount `spa` entry point is resolved
+  only inside its mount directory.
 
 ```
 GET /../secret.txt          -> 404

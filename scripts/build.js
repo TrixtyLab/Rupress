@@ -81,7 +81,7 @@ const REQUIRED_PLATFORM_BINDINGS = [
 /**
  * The files of the JavaScript layer generated on every build.
  */
-const REQUIRED_JS_FILES = ['index.js', 'http.js', 'errors.js', 'validation.js', 'index.d.ts'];
+const REQUIRED_JS_FILES = ['index.js', 'cli.js', 'http.js', 'errors.js', 'validation.js', 'index.d.ts'];
 
 /**
  * The target triple requested for the compilation, when it is not the host one.

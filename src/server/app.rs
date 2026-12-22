@@ -19,7 +19,7 @@ use crate::session::{CsrfConfig, CsrfMode, SessionConfig, SessionStore};
 use crate::tls::TlsRootPolicy;
 use crate::types::{
     HandlerTsfn, HookTsfn, JsCloseResult, JsCorsOptions, JsHookOutcome, JsProxyRoute, JsResponse,
-    JsSecurityOptions, JsStaticOptions,
+    JsSecurityOptions, JsStaticMountOptions, JsStaticOptions,
 };
 
 /**
@@ -118,6 +118,7 @@ pub struct App {
     security: Arc<RwLock<SecurityConfig>>,
     proxy_routes: Vec<ProxyRoute>,
     spa_fallback: Option<String>,
+    clean_urls: bool,
     cache_max_age: u32,
     cache_immutable_max_age: u32,
     static_config: StaticConfig,
@@ -138,6 +139,7 @@ impl App {
             security: Arc::new(RwLock::new(SecurityConfig::default())),
             proxy_routes: Vec::new(),
             spa_fallback: None,
+            clean_urls: false,
             cache_max_age: 3600,
             cache_immutable_max_age: 31_536_000,
             static_config: StaticConfig::default(),
@@ -300,6 +302,15 @@ impl App {
     }
 
     /**
+     * Enables or disables the clean URLs of the static files.
+     */
+    #[napi]
+    pub fn set_clean_urls(&mut self, enabled: bool) -> Result<()> {
+        self.clean_urls = enabled;
+        Ok(())
+    }
+
+    /**
      * Sets the cache policy of the static files.
      */
     #[napi]
@@ -413,13 +424,20 @@ impl App {
     }
 
     #[napi]
-    pub fn add_static(&mut self, prefix: String, dir: String) -> Result<()> {
+    pub fn add_static(
+        &mut self,
+        prefix: String,
+        dir: String,
+        options: Option<JsStaticMountOptions>,
+    ) -> Result<()> {
         let path = std::path::PathBuf::from(dir);
+        let options = options.unwrap_or_default();
         let mut router = self.router.write().map_err(|e| {
             Error::from_reason(format!("Failed to acquire router lock: {}", e))
         })?;
-        router.add_static(prefix, path);
-        Ok(())
+        router
+            .add_static(prefix, path, options.spa, options.clean_urls)
+            .map_err(Error::from_reason)
     }
 
     #[napi]
@@ -585,6 +603,7 @@ impl App {
                 security: Arc::new(sec_config),
                 proxy_routes: Arc::new(self.proxy_routes.clone()),
                 spa_fallback: self.spa_fallback.clone(),
+                clean_urls: self.clean_urls,
                 cache_max_age: self.cache_max_age,
                 cache_immutable_max_age: self.cache_immutable_max_age,
                 static_config: self.static_config.clone(),
