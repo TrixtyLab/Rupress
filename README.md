@@ -98,10 +98,15 @@ The object passed to `serve()` mixes **options** (`cors`, `static`, `security`, 
 Serve a production build without writing a server entry point:
 
 ```bash
-npx rupress ./dist              # clean URLs and compression enabled by default
-npx rupress ./dist -s           # single page app: unknown routes serve index.html
-npx rupress ./dist --mount /docs=./docs/build
+npm install -g @trixtylab/rupress   # or: pnpm add -g @trixtylab/rupress
+rupress ./dist                      # clean URLs and compression enabled by default
+rupress ./dist -s                   # single page app: unknown routes serve index.html
+rupress ./dist --mount /docs=./docs/build
 ```
+
+Without installing globally, use `npx @trixtylab/rupress ./dist` (or
+`pnpm dlx @trixtylab/rupress ./dist`). Inside a project that depends on the package,
+`npx @trixtylab/rupress ./dist` and `pnpm exec rupress ./dist` resolve the local `rupress` binary.
 
 The CLI is a thin JavaScript wrapper around `serve()`. It reads an optional JSON
 configuration file (`.rupressrc.json` or `-c`), never runs JavaScript configuration, and
