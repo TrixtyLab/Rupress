@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -8,29 +9,46 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use futures_util::stream;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper::header::{
-    HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_CREDENTIALS,
-    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD, CONTENT_ENCODING, CONTENT_RANGE, ETAG,
-    IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED, ORIGIN, RANGE, VARY,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES,
+    ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD,
+    CONTENT_ENCODING, CONTENT_RANGE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE,
+    LAST_MODIFIED, ORIGIN, RANGE, SET_COOKIE, VARY,
 };
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use multer::{Constraints, Multipart, SizeLimit};
+use napi::bindgen_prelude::Buffer;
 use napi::threadsafe_function::ThreadsafeFunctionCallMode;
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
 
-use crate::auth::{AuthError, AuthUser};
+use crate::auth::{
+    extract_header_credential, AuthConfig, AuthError, AuthUser, HeaderCredential,
+};
+use crate::hooks::{HookError, HookRuntime};
 use crate::mime::{cache_control, get_mime_type};
 use crate::proxy::{self, ProxyRoute};
 use crate::router::{CorsConfig, MethodRouter};
 use crate::security::{resolve_client_ip, RateLimiter, SecurityConfig, SecurityHeadersConfig};
-use crate::types::{JsDispatchPayload, JsRequest, JsResponse, JsUser, RouteMatch};
+use crate::session::{
+    is_valid_token, now_millis, parse_cookies, parse_external_session, parse_session_update,
+    random_token, session_clear_cookie, session_save_payload, session_set_cookie,
+    validate_session_user, CsrfMode, SessionEntry, SessionStore, SessionUser,
+};
+use crate::types::{
+    JsCsrfState, JsDispatchPayload, JsMultipart, JsMultipartField, JsMultipartFile, JsRequest,
+    JsResponse, JsSessionState, JsUser, RouteMatch,
+};
 use crate::url::{decode_path, parse_query, parse_query_multi};
 
 /**
@@ -1221,6 +1239,533 @@ fn log_access(
 }
 
 /**
+ * Maps a failed JavaScript hook call to an HTTP response.
+ */
+fn hook_error_response(
+    error: HookError,
+    label: &str,
+    path: &str,
+    cors: &CorsContext,
+    security_headers: &SecurityHeadersConfig,
+) -> Response<Full<Bytes>> {
+    match error {
+        HookError::Timeout => {
+            eprintln!("[server] The {} hook timed out while serving {}", label, path);
+            json_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "A required service timed out while processing the request.",
+                Some(path),
+                cors,
+                security_headers,
+            )
+        }
+        HookError::Status(status, message) => {
+            let status = StatusCode::from_u16(status)
+                .ok()
+                .filter(|status| !status.is_informational() && !status.is_success())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            json_error_response(status, &message, Some(path), cors, security_headers)
+        }
+        HookError::Failed(message) | HookError::Unavailable(message) => {
+            eprintln!(
+                "[server] The {} hook failed while serving {}: {}",
+                label, path, message
+            );
+            json_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "An internal server error occurred.",
+                Some(path),
+                cors,
+                security_headers,
+            )
+        }
+    }
+}
+
+/**
+ * Reports an invalid value returned by a hook without leaking details to the client.
+ */
+fn invalid_hook_result_response(
+    label: &str,
+    path: &str,
+    message: &str,
+    cors: &CorsContext,
+    security_headers: &SecurityHeadersConfig,
+) -> Response<Full<Bytes>> {
+    eprintln!(
+        "[server] The {} hook returned an invalid result while serving {}: {}",
+        label, path, message
+    );
+    json_error_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "An internal server error occurred.",
+        Some(path),
+        cors,
+        security_headers,
+    )
+}
+
+/**
+ * Invokes `security.auth.provider` and validates its answer.
+ */
+#[allow(clippy::result_large_err)]
+async fn invoke_auth_provider(
+    hooks: &HookRuntime,
+    timeout: Duration,
+    payload: Value,
+    path: &str,
+    cors: &CorsContext,
+    security_headers: &SecurityHeadersConfig,
+) -> Result<Option<AuthUser>, Response<Full<Bytes>>> {
+    let value = hooks
+        .invoke("auth.provider", payload, timeout)
+        .await
+        .map_err(|error| {
+            hook_error_response(error, "authentication provider", path, cors, security_headers)
+        })?;
+
+    let user = validate_session_user(&value).map_err(|message| {
+        invalid_hook_result_response(
+            "authentication provider",
+            path,
+            &message,
+            cors,
+            security_headers,
+        )
+    })?;
+
+    Ok(user.map(|user| AuthUser {
+        name: user.name,
+        permissions: user.permissions,
+        authenticated: true,
+    }))
+}
+
+/**
+ * Refreshes (or revokes) an identity with `security.auth.resolveUser`.
+ */
+#[allow(clippy::result_large_err)]
+async fn apply_resolve_user(
+    hooks: &HookRuntime,
+    timeout: Duration,
+    user: AuthUser,
+    source: &str,
+    path: &str,
+    cors: &CorsContext,
+    security_headers: &SecurityHeadersConfig,
+) -> Result<AuthUser, Response<Full<Bytes>>> {
+    let payload = json!({
+        "user": {
+            "name": user.name,
+            "permissions": user.permissions,
+        },
+        "source": source,
+    });
+
+    let value = hooks
+        .invoke("auth.resolveUser", payload, timeout)
+        .await
+        .map_err(|error| {
+            hook_error_response(
+                error,
+                "authentication resolveUser",
+                path,
+                cors,
+                security_headers,
+            )
+        })?;
+
+    let resolved = validate_session_user(&value).map_err(|message| {
+        invalid_hook_result_response(
+            "authentication resolveUser",
+            path,
+            &message,
+            cors,
+            security_headers,
+        )
+    })?;
+
+    match resolved {
+        Some(user) => Ok(AuthUser {
+            name: user.name,
+            permissions: user.permissions,
+            authenticated: true,
+        }),
+        None => Err(json_error_response(
+            StatusCode::UNAUTHORIZED,
+            "The credential is not valid.",
+            Some(path),
+            cors,
+            security_headers,
+        )),
+    }
+}
+
+/**
+ * Resolves the identity of a request from the credentials, the session or the
+ * anonymous policy. The second value of the answer tells whether a header
+ * credential authenticated the request (those requests are exempt from CSRF).
+ */
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::result_large_err)]
+async fn resolve_identity(
+    headers: &HeaderMap,
+    session_user: Option<SessionUser>,
+    route_is_public: bool,
+    auth: &AuthConfig,
+    hooks: &HookRuntime,
+    path: &str,
+    cors: &CorsContext,
+    security_headers: &SecurityHeadersConfig,
+) -> Result<(AuthUser, bool), Response<Full<Bytes>>> {
+    let unauthorized = |message: &str| {
+        json_error_response(
+            StatusCode::UNAUTHORIZED,
+            message,
+            Some(path),
+            cors,
+            security_headers,
+        )
+    };
+
+    if !auth.enabled {
+        let user = match session_user {
+            Some(user) => {
+                let user = AuthUser {
+                    name: user.name,
+                    permissions: user.permissions,
+                    authenticated: true,
+                };
+
+                if auth.resolve_user {
+                    apply_resolve_user(
+                        hooks,
+                        auth.hook_timeout,
+                        user,
+                        "session",
+                        path,
+                        cors,
+                        security_headers,
+                    )
+                    .await?
+                } else {
+                    user
+                }
+            }
+            None => AuthUser::default(),
+        };
+
+        return Ok((user, false));
+    }
+
+    let (mut user, source, from_header) =
+        if let Some(credential) = extract_header_credential(headers) {
+            match credential {
+                HeaderCredential::ApiKey(key) => {
+                    if let Some(user) = auth.verify_api_key(&key) {
+                        (user, "apiKey", true)
+                    } else if auth.provider {
+                        let user = invoke_auth_provider(
+                            hooks,
+                            auth.hook_timeout,
+                            json!({ "type": "apiKey", "apiKey": key }),
+                            path,
+                            cors,
+                            security_headers,
+                        )
+                        .await?;
+
+                        match user {
+                            Some(user) => (user, "apiKey", true),
+                            None => return Err(unauthorized("The credential is not valid.")),
+                        }
+                    } else {
+                        return Err(unauthorized("The credential is not valid."));
+                    }
+                }
+                HeaderCredential::Bearer {
+                    token,
+                    jwt_shaped: true,
+                } => match auth.verify_jwt(&token) {
+                    Ok(user) => (user, "jwt", true),
+                    Err(AuthError::Expired) => {
+                        return Err(unauthorized("The credential has expired."));
+                    }
+                    Err(AuthError::Invalid) => {
+                        return Err(unauthorized("The credential is not valid."));
+                    }
+                },
+                HeaderCredential::Bearer {
+                    token,
+                    jwt_shaped: false,
+                } => {
+                    if auth.provider {
+                        let user = invoke_auth_provider(
+                            hooks,
+                            auth.hook_timeout,
+                            json!({ "type": "bearer", "token": token }),
+                            path,
+                            cors,
+                            security_headers,
+                        )
+                        .await?;
+
+                        match user {
+                            Some(user) => (user, "bearer", true),
+                            None => return Err(unauthorized("The credential is not valid.")),
+                        }
+                    } else {
+                        return Err(unauthorized("The credential is not valid."));
+                    }
+                }
+            }
+        } else if let Some(session_user) = session_user {
+            (
+                AuthUser {
+                    name: session_user.name,
+                    permissions: session_user.permissions,
+                    authenticated: true,
+                },
+                "session",
+                false,
+            )
+        } else if route_is_public || auth.allow_anonymous {
+            (AuthUser::default(), "", false)
+        } else {
+            return Err(unauthorized("Authentication is required."));
+        };
+
+    if auth.resolve_user && !source.is_empty() {
+        user = apply_resolve_user(
+            hooks,
+            auth.hook_timeout,
+            user,
+            source,
+            path,
+            cors,
+            security_headers,
+        )
+        .await?;
+    }
+
+    Ok((user, from_header))
+}
+
+/**
+ * Extracts the lowercase media type of a `Content-Type` header value.
+ */
+fn content_type_media_type(value: &str) -> String {
+    value
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/**
+ * Parses a `multipart/form-data` request body with the configured size limits.
+ */
+async fn parse_multipart_body(
+    content_type: &str,
+    raw_body: Bytes,
+    max_body_size: usize,
+) -> Result<JsMultipart, String> {
+    let boundary =
+        multer::parse_boundary(content_type).map_err(|err| format!("invalid boundary: {}", err))?;
+    let limit = max_body_size as u64;
+    let constraints = Constraints::new().size_limit(
+        SizeLimit::new()
+            .whole_stream(limit)
+            .per_field(limit),
+    );
+    let body_stream = stream::once(async move { Ok::<Bytes, Infallible>(raw_body) });
+    let mut multipart = Multipart::with_constraints(body_stream, boundary, constraints);
+
+    let mut fields = Vec::new();
+    let mut files = Vec::new();
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|err| format!("invalid field: {}", err))?
+    {
+        let name = field.name().unwrap_or_default().to_string();
+        let file_name = field.file_name().map(str::to_string);
+        let field_content_type = field.content_type().map(|value| value.to_string());
+        let data = field
+            .bytes()
+            .await
+            .map_err(|err| format!("invalid field body: {}", err))?;
+
+        match file_name {
+            Some(filename) => {
+                let size = data.len() as u32;
+                files.push(JsMultipartFile {
+                    field: name,
+                    filename,
+                    content_type: field_content_type,
+                    data: Buffer::from(data.to_vec()),
+                    size,
+                });
+            }
+            None => {
+                fields.push(JsMultipartField {
+                    name,
+                    value: String::from_utf8_lossy(&data).into_owned(),
+                });
+            }
+        }
+    }
+
+    Ok(JsMultipart { fields, files })
+}
+
+/**
+ * Reads the CSRF token from the body field of a parsed request.
+ */
+fn extract_csrf_body_field(
+    content_type: &str,
+    raw_body: &str,
+    multipart: Option<&JsMultipart>,
+    field: &str,
+) -> Option<String> {
+    let media_type = content_type_media_type(content_type);
+
+    if media_type == "application/json" || media_type.ends_with("+json") {
+        let value: Value = serde_json::from_str(raw_body).ok()?;
+        return value.get(field)?.as_str().map(str::to_string);
+    }
+
+    if media_type == "application/x-www-form-urlencoded" {
+        return parse_query(raw_body).get(field).cloned();
+    }
+
+    if media_type == "multipart/form-data" {
+        return multipart
+            .and_then(|payload| payload.fields.iter().find(|item| item.name == field))
+            .map(|item| item.value.clone());
+    }
+
+    None
+}
+
+/**
+ * Compares two CSRF tokens in constant time.
+ */
+fn csrf_tokens_match(provided: &str, expected: &str) -> bool {
+    !provided.is_empty()
+        && !expected.is_empty()
+        && bool::from(provided.as_bytes().ct_eq(expected.as_bytes()))
+}
+
+/**
+ * Persists the session update emitted by JavaScript and returns the session
+ * cookie that must be attached to the response.
+ */
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::result_large_err)]
+async fn persist_session_update(
+    serialized: &str,
+    loaded: Option<&SessionEntry>,
+    sec: &SecurityConfig,
+    hooks: &HookRuntime,
+    sessions: &SessionStore,
+    now_ms: u64,
+    path: &str,
+    cors: &CorsContext,
+) -> Result<Option<String>, Response<Full<Bytes>>> {
+    let change = match parse_session_update(serialized, loaded, sec.session.max_age_ms, now_ms) {
+        Ok(change) => change,
+        Err(message) => {
+            return Err(invalid_hook_result_response(
+                "session update",
+                path,
+                &message,
+                cors,
+                &sec.headers,
+            ));
+        }
+    };
+
+    if let Some(destroy_id) = &change.destroy_id {
+        if sec.session.external_store {
+            if let Err(error) = hooks
+                .invoke(
+                    "session.destroy",
+                    json!({ "id": destroy_id }),
+                    sec.session.store_timeout,
+                )
+                .await
+            {
+                return Err(hook_error_response(
+                    error,
+                    "session store destroy",
+                    path,
+                    cors,
+                    &sec.headers,
+                ));
+            }
+        } else {
+            sessions.destroy(destroy_id);
+        }
+    }
+
+    let mut saved = None;
+
+    if let Some(entry) = change.save {
+        if sec.session.external_store {
+            if let Err(error) = hooks
+                .invoke(
+                    "session.save",
+                    session_save_payload(&entry),
+                    sec.session.store_timeout,
+                )
+                .await
+            {
+                return Err(hook_error_response(
+                    error,
+                    "session store save",
+                    path,
+                    cors,
+                    &sec.headers,
+                ));
+            }
+        } else {
+            sessions.save(entry.clone(), now_ms);
+        }
+
+        saved = Some(entry);
+    }
+
+    if change.set_cookie {
+        return Ok(saved.as_ref().map(|entry| {
+            session_set_cookie(&sec.session, &entry.id, entry.expires_at, now_ms)
+        }));
+    }
+
+    if change.clear_cookie {
+        return Ok(Some(session_clear_cookie(&sec.session)));
+    }
+
+    Ok(None)
+}
+
+/**
+ * Builds the transient session used before a request touches the session.
+ */
+fn new_session_entry(sec: &SecurityConfig, now_ms: u64) -> SessionEntry {
+    SessionEntry {
+        id: random_token(),
+        data: Map::new(),
+        user: None,
+        csrf_token: Some(random_token()),
+        expires_at: now_ms + sec.session.max_age_ms,
+        created_at: now_ms,
+    }
+}
+
+/**
  * Forwards a request to the upstream server of a proxy route.
  */
 async fn forward_to_upstream(
@@ -1269,6 +1814,8 @@ pub struct ServerOptions {
     pub cache_max_age: u32,
     pub cache_immutable_max_age: u32,
     pub static_config: StaticConfig,
+    pub hooks: Arc<HookRuntime>,
+    pub sessions: Arc<SessionStore>,
 }
 
 /**
@@ -1300,6 +1847,8 @@ pub async fn start_server(
     let cache_max_age = options.cache_max_age;
     let cache_immutable_max_age = options.cache_immutable_max_age;
     let static_config = options.static_config;
+    let hooks = options.hooks;
+    let sessions = options.sessions;
     let listener = TcpListener::bind(addr).await?;
     let bound_port = listener.local_addr()?.port();
     let rate_limiter = Arc::new(RateLimiter::new(
@@ -1345,6 +1894,8 @@ pub async fn start_server(
             let proxy_ref = proxy_routes.clone();
             let spa_ref = spa_fallback.clone();
             let static_config_ref = static_config.clone();
+            let hooks_ref = hooks.clone();
+            let sessions_ref = sessions.clone();
             let peer_ip: IpAddr = peer_addr.ip();
             let mut connection_shutdown = shutdown_rx.clone();
             let connection_active = active_ref.clone();
@@ -1360,6 +1911,8 @@ pub async fn start_server(
                     let proxy_routes = proxy_ref.clone();
                     let spa_fallback = spa_ref.clone();
                     let static_config = static_config_ref.clone();
+                    let hooks = hooks_ref.clone();
+                    let sessions = sessions_ref.clone();
 
                     async move {
                         let path = req.uri().path().to_string();
@@ -1487,42 +2040,95 @@ pub async fn start_server(
                             _ => false,
                         };
 
+                        // Cookies are parsed once so they can feed the session, the
+                        // CSRF validation and the JavaScript context.
+                        let cookies = parse_cookies(req.headers());
+                        let now_ms = now_millis();
+
+                        // The session is loaded (or started as a transient one) when
+                        // the session layer is enabled. It is only persisted after the
+                        // handler explicitly updates it.
+                        let loaded_session: Option<SessionEntry> = if sec.session.enabled {
+                            let cookie_token = cookies
+                                .get(&sec.session.name)
+                                .map(|value| value.as_str())
+                                .filter(|token| is_valid_token(token));
+
+                            match cookie_token {
+                                Some(token) if sec.session.external_store => {
+                                    match hooks
+                                        .invoke(
+                                            "session.load",
+                                            json!({ "id": token }),
+                                            sec.session.store_timeout,
+                                        )
+                                        .await
+                                    {
+                                        Ok(value) => match parse_external_session(
+                                            value, token, now_ms,
+                                        ) {
+                                            Ok(entry) => entry,
+                                            Err(message) => {
+                                                return Ok::<_, hyper::Error>(
+                                                    invalid_hook_result_response(
+                                                        "session store load",
+                                                        &path,
+                                                        &message,
+                                                        &cors,
+                                                        &sec.headers,
+                                                    ),
+                                                );
+                                            }
+                                        },
+                                        Err(error) => {
+                                            return Ok::<_, hyper::Error>(hook_error_response(
+                                                error,
+                                                "session store load",
+                                                &path,
+                                                &cors,
+                                                &sec.headers,
+                                            ));
+                                        }
+                                    }
+                                }
+                                Some(token) => sessions.load(token, now_ms),
+                                None => None,
+                            }
+                        } else {
+                            None
+                        };
+
+                        let session_entry = if sec.session.enabled {
+                            Some(
+                                loaded_session
+                                    .clone()
+                                    .unwrap_or_else(|| new_session_entry(&sec, now_ms)),
+                            )
+                        } else {
+                            None
+                        };
+
                         // The identity of the client is resolved before the request is
                         // consumed, so the handlers can use it and the permissions of the
                         // route can be checked.
-                        let user = match sec.auth.authenticate(req.headers()) {
-                            Ok(user) => user,
-                            // A public route accepts an anonymous request, but a forged or
-                            // expired credential is still rejected instead of ignored.
-                            Err(AuthError::Missing)
-                                if route_is_public && !sec.auth.has_credentials(req.headers()) =>
-                            {
-                                AuthUser::default()
-                            }
-                            Err(error) => {
-                                let (status, message) = match error {
-                                    AuthError::Missing => (
-                                        StatusCode::UNAUTHORIZED,
-                                        "Authentication is required.",
-                                    ),
-                                    AuthError::Expired => (
-                                        StatusCode::UNAUTHORIZED,
-                                        "The credential has expired.",
-                                    ),
-                                    AuthError::Invalid => (
-                                        StatusCode::UNAUTHORIZED,
-                                        "The credential is not valid.",
-                                    ),
-                                };
+                        let session_user = session_entry
+                            .as_ref()
+                            .and_then(|entry| entry.user.clone());
 
-                                return Ok::<_, hyper::Error>(json_error_response(
-                                    status,
-                                    message,
-                                    Some(&path),
-                                    &cors,
-                                    &sec.headers,
-                                ));
-                            }
+                        let (user, authenticated_by_header) = match resolve_identity(
+                            req.headers(),
+                            session_user,
+                            route_is_public,
+                            &sec.auth,
+                            &hooks,
+                            &path,
+                            &cors,
+                            &sec.headers,
+                        )
+                        .await
+                        {
+                            Ok(identity) => identity,
+                            Err(response) => return Ok::<_, hyper::Error>(response),
                         };
 
                         // A protocol upgrade (WebSocket) is handled before the body is
@@ -1655,6 +2261,7 @@ pub async fn start_server(
                             .iter()
                             .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
                             .collect();
+                        let content_type = headers.get("content-type").cloned().unwrap_or_default();
 
                         let (parts, incoming_body) = req.into_parts();
 
@@ -1833,6 +2440,128 @@ pub async fn start_server(
                                     ));
                                 }
 
+                                // The multipart payload is parsed only for matched routes
+                                // (the proxy receives the raw bytes untouched).
+                                let mut multipart: Option<JsMultipart> = None;
+
+                                if content_type_media_type(&content_type) == "multipart/form-data" {
+                                    match parse_multipart_body(
+                                        &content_type,
+                                        raw_body.clone(),
+                                        sec.max_body_size,
+                                    )
+                                    .await
+                                    {
+                                        Ok(parsed) => multipart = Some(parsed),
+                                        Err(err) => {
+                                            eprintln!(
+                                                "[server] Failed to parse the multipart payload ({}): {}",
+                                                path, err
+                                            );
+                                            return Ok::<_, hyper::Error>(json_error_response(
+                                                StatusCode::BAD_REQUEST,
+                                                "The multipart/form-data payload is malformed.",
+                                                Some(&path),
+                                                &cors,
+                                                &sec.headers,
+                                            ));
+                                        }
+                                    }
+                                }
+
+                                // CSRF protects the unsafe methods that were not
+                                // authenticated by a header credential. The header takes
+                                // precedence over the body field, and a present but empty
+                                // header is rejected without falling back to the body.
+                                if sec.csrf.enabled
+                                    && route_auth.csrf
+                                    && !authenticated_by_header
+                                    && matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
+                                {
+                                    let expected = match sec.csrf.mode {
+                                        CsrfMode::Session => session_entry
+                                            .as_ref()
+                                            .and_then(|entry| entry.csrf_token.clone()),
+                                        CsrfMode::Cookie => {
+                                            cookies.get(&sec.csrf.cookie_name).cloned()
+                                        }
+                                    };
+
+                                    let provided = if let Some(value) =
+                                        parts.headers.get(sec.csrf.header.as_str())
+                                    {
+                                        value
+                                            .to_str()
+                                            .ok()
+                                            .map(str::trim)
+                                            .filter(|text| !text.is_empty())
+                                            .map(str::to_string)
+                                    } else {
+                                        extract_csrf_body_field(
+                                            &content_type,
+                                            body.as_deref().unwrap_or(""),
+                                            multipart.as_ref(),
+                                            &sec.csrf.field,
+                                        )
+                                    };
+
+                                    let valid = match (provided.as_deref(), expected.as_deref()) {
+                                        (Some(provided), Some(expected)) => {
+                                            csrf_tokens_match(provided, expected)
+                                        }
+                                        _ => false,
+                                    };
+
+                                    if !valid {
+                                        return Ok::<_, hyper::Error>(json_error_response(
+                                            StatusCode::FORBIDDEN,
+                                            "The CSRF token is missing or invalid.",
+                                            Some(&path),
+                                            &cors,
+                                            &sec.headers,
+                                        ));
+                                    }
+                                }
+
+                                let session_state = session_entry.as_ref().map(|entry| {
+                                    JsSessionState {
+                                        id: entry.id.clone(),
+                                        is_new: loaded_session.is_none(),
+                                        data: serde_json::to_string(&entry.data)
+                                            .unwrap_or_else(|_| "{}".to_string()),
+                                        user: entry.user.as_ref().map(|user| JsUser {
+                                            name: user.name.clone(),
+                                            permissions: user.permissions.clone(),
+                                        }),
+                                        csrf_token: entry.csrf_token.clone(),
+                                    }
+                                });
+
+                                let csrf_state = if sec.csrf.enabled {
+                                    Some(JsCsrfState {
+                                        mode: match sec.csrf.mode {
+                                            CsrfMode::Session => "session".to_string(),
+                                            CsrfMode::Cookie => "cookie".to_string(),
+                                        },
+                                        token: match sec.csrf.mode {
+                                            CsrfMode::Session => session_entry
+                                                .as_ref()
+                                                .and_then(|entry| entry.csrf_token.clone()),
+                                            CsrfMode::Cookie => {
+                                                cookies.get(&sec.csrf.cookie_name).cloned()
+                                            }
+                                        },
+                                        cookie_name: sec.csrf.cookie_name.clone(),
+                                        cookie_path: sec.csrf.cookie.path.clone(),
+                                        cookie_domain: sec.csrf.cookie.domain.clone(),
+                                        cookie_http_only: sec.csrf.cookie.http_only,
+                                        cookie_secure: sec.csrf.cookie.secure,
+                                        cookie_same_site: sec.csrf.cookie.same_site.as_str().to_string(),
+                                    })
+                                } else {
+                                    None
+                                };
+
                                 let request_id = next_id.fetch_add(1, Ordering::Relaxed);
                                 let (tx, rx) = oneshot::channel::<JsResponse>();
 
@@ -1850,6 +2579,10 @@ pub async fn start_server(
                                     query_all,
                                     headers,
                                     body,
+                                    cookies: Some(cookies),
+                                    session: session_state,
+                                    csrf: csrf_state,
+                                    multipart,
                                     // The identity is only attached when it comes from a
                                     // verified credential.
                                     user: if user.authenticated {
@@ -1916,6 +2649,34 @@ pub async fn start_server(
                                             }
                                         }
 
+                                        // The session update is persisted before the response
+                                        // is built, so a store failure can still be reported
+                                        // instead of committing the handler response.
+                                        let session_cookie = if sec.session.enabled {
+                                            match js_res.session.as_deref() {
+                                                Some(serialized) => match persist_session_update(
+                                                    serialized,
+                                                    loaded_session.as_ref(),
+                                                    &sec,
+                                                    &hooks,
+                                                    &sessions,
+                                                    now_ms,
+                                                    &path,
+                                                    &cors,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(cookie) => cookie,
+                                                    Err(response) => {
+                                                        return Ok::<_, hyper::Error>(response);
+                                                    }
+                                                },
+                                                None => None,
+                                            }
+                                        } else {
+                                            None
+                                        };
+
                                         let status_code = js_res
                                             .status
                                             .and_then(|s| StatusCode::from_u16(s).ok())
@@ -1951,18 +2712,34 @@ pub async fn start_server(
                                             Bytes::new()
                                         };
 
-                                        Ok::<_, hyper::Error>(
-                                            resp_builder
-                                                .body(Full::new(resp_body_bytes))
-                                                .unwrap_or_else(|_| {
-                                                    Response::builder()
-                                                        .status(StatusCode::INTERNAL_SERVER_ERROR)
-                                                        .body(Full::new(Bytes::from(
-                                                            "Error constructing HTTP response",
-                                                        )))
-                                                        .unwrap()
-                                                }),
-                                        )
+                                        let mut response = resp_builder
+                                            .body(Full::new(resp_body_bytes))
+                                            .unwrap_or_else(|_| {
+                                                Response::builder()
+                                                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                                    .body(Full::new(Bytes::from(
+                                                        "Error constructing HTTP response",
+                                                    )))
+                                                    .unwrap()
+                                            });
+
+                                        {
+                                            let response_headers = response.headers_mut();
+
+                                            for cookie in js_res.cookies.unwrap_or_default() {
+                                                if let Ok(value) = HeaderValue::from_str(&cookie) {
+                                                    response_headers.append(SET_COOKIE, value);
+                                                }
+                                            }
+
+                                            if let Some(cookie) = session_cookie {
+                                                if let Ok(value) = HeaderValue::from_str(&cookie) {
+                                                    response_headers.append(SET_COOKIE, value);
+                                                }
+                                            }
+                                        }
+
+                                        Ok::<_, hyper::Error>(response)
                                     }
                                     Ok(Err(_)) => {
                                         // The handler aborted without answering: the pending

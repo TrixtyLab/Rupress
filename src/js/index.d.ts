@@ -10,9 +10,28 @@ export interface RequestContext<TBody = any> {
   headers: Record<string, string>;
   body: TBody;
   rawBody: string | null;
-  /** The identity of the client, when the authentication layer is enabled. */
+  /** The cookies sent by the client, parsed from the `Cookie` header. */
+  cookies: Record<string, string>;
+  /** The server-side session, when `security.session` is enabled. */
+  session: Session | null;
+  /**
+   * The files parsed from a `multipart/form-data` request. Empty when the
+   * request is not multipart or carries no files.
+   */
+  files: MultipartFile[];
+  /** The identity of the client, resolved by the authentication layer. */
   user: AuthUser | null;
   json(): any;
+  /**
+   * Returns the CSRF token of the request, issuing it (and its cookie in
+   * cookie mode) when it was not created yet. Returns `null` when CSRF
+   * protection is disabled.
+   */
+  csrfToken(): string | null;
+  /** Adds a `Set-Cookie` header to the response. */
+  setCookie(name: string, value: string, options?: CookieOptions): void;
+  /** Clears a cookie through an expired `Set-Cookie` header. */
+  clearCookie(name: string, options?: CookieOptions): void;
 }
 
 /**
@@ -21,6 +40,139 @@ export interface RequestContext<TBody = any> {
 export interface AuthUser {
   name: string;
   permissions: string[];
+}
+
+/**
+ * The value of the `SameSite` attribute of a cookie.
+ */
+export type SameSiteOption = 'Strict' | 'Lax' | 'None' | 'strict' | 'lax' | 'none';
+
+/**
+ * Options accepted when setting or clearing a cookie from a handler.
+ */
+export interface CookieOptions {
+  /** Default: `/`. */
+  path?: string;
+  domain?: string;
+  /** Lifetime in seconds. */
+  maxAge?: number;
+  expires?: Date | number | string;
+  httpOnly?: boolean;
+  secure?: boolean;
+  /** Default: `Lax` when the cookie is issued by a session or CSRF layer. */
+  sameSite?: SameSiteOption;
+}
+
+/**
+ * Cookie attributes of the session cookie.
+ */
+export interface SessionCookieOptions {
+  httpOnly?: boolean;
+  secure?: boolean;
+  sameSite?: SameSiteOption;
+  path?: string;
+  domain?: string;
+}
+
+/**
+ * A session stored by an external session store.
+ */
+export interface SessionStoreEntry {
+  id: string;
+  data: Record<string, any>;
+  user: AuthUser | null;
+  csrfToken: string | null;
+  /** Absolute expiration in milliseconds since the Unix epoch. */
+  expiresAt: number;
+  /** Creation time in milliseconds since the Unix epoch. */
+  createdAt: number;
+}
+
+/**
+ * External session store. The hooks may be synchronous or return promises;
+ * any database or ORM can be used behind them.
+ */
+export interface SessionStore {
+  load(payload: { id: string }): SessionStoreEntry | null | undefined | Promise<SessionStoreEntry | null | undefined>;
+  save(entry: SessionStoreEntry): void | Promise<void>;
+  destroy?(payload: { id: string }): void | Promise<void>;
+}
+
+/**
+ * The credential received by the `security.auth.provider` hook.
+ */
+export type AuthCredential =
+  | { type: 'apiKey'; apiKey: string }
+  | { type: 'bearer'; token: string };
+
+/**
+ * Where the identity being refreshed by `resolveUser` came from.
+ */
+export type AuthSource = 'apiKey' | 'bearer' | 'jwt' | 'session';
+
+/**
+ * Validates a database-backed API key or an opaque bearer token. Returning
+ * `null` or `undefined` rejects the request with `401`. Throwing an `HttpError`
+ * preserves its status.
+ */
+export type AuthProvider = (
+  credential: AuthCredential
+) => AuthUser | null | undefined | Promise<AuthUser | null | undefined>;
+
+/**
+ * Refreshes (or revokes) an identity after a credential or session was
+ * accepted. Returning `null` or `undefined` rejects the request with `401`.
+ */
+export type ResolveUserHook = (
+  user: AuthUser,
+  source: AuthSource
+) => AuthUser | null | undefined | Promise<AuthUser | null | undefined>;
+
+/**
+ * A file parsed from a `multipart/form-data` request.
+ */
+export interface MultipartFile {
+  /** Name of the form field. */
+  field: string;
+  /** Filename sent by the client. */
+  filename: string;
+  contentType: string | null;
+  data: Buffer;
+  size: number;
+}
+
+/**
+ * The server-side session exposed to route handlers.
+ *
+ * The session is issued lazily: reading or exposing it does not emit a
+ * `Set-Cookie` header. Any mutation marks it for saving during finalization.
+ */
+export interface Session {
+  /** The identifier of the session. */
+  readonly id: string;
+  /** Whether the session was created during this request. */
+  readonly isNew: boolean;
+  /** The identity attached with `login()`, or `null`. */
+  readonly user: AuthUser | null;
+  /** Reads a value of the session data. */
+  get(key: string, fallback?: any): any;
+  /** Stores a JSON-serializable value, marking the session for save. */
+  set(key: string, value: any): this;
+  /** Removes a key, returning whether it existed. */
+  delete(key: string): boolean;
+  /** Removes every value of the session data. */
+  clear(): this;
+  /** Destroys the session and clears its cookie. */
+  destroy(): this;
+  /** Alias of `destroy()`. */
+  logout(): this;
+  /**
+   * Rotates the session identifier and CSRF token, attaches the identity and
+   * keeps the session data.
+   */
+  login(user: AuthUser): this;
+  /** Starts a fresh session with a new identifier, token and empty data. */
+  regenerate(): this;
 }
 
 export interface CustomResponse {
@@ -518,6 +670,18 @@ export interface AuthOptions {
   jwt?: JwtOptions;
   /** Allows the requests without credentials. Default: false. */
   allowAnonymous?: boolean;
+  /**
+   * Validates API keys stored outside the configuration (a database, for
+   * instance) and opaque bearer tokens. Static `apiKeys` are checked first.
+   */
+  provider?: AuthProvider;
+  /**
+   * Refreshes or revokes an identity accepted from a credential or a session.
+   * Runs on every authenticated request.
+   */
+  resolveUser?: ResolveUserHook;
+  /** Timeout of the authentication hooks, in milliseconds. Default: 5000. */
+  hookTimeout?: number;
 }
 
 /**
@@ -545,6 +709,52 @@ export interface SecurityHeadersOptions {
   referrerPolicy?: string | false;
   xContentTypeOptions?: string | false;
   xXssProtection?: string | false;
+}
+
+/**
+ * Configuration of the server-side sessions. `true` enables the default
+ * in-memory store and cookie settings.
+ */
+export interface SessionOptions {
+  /** Name of the session cookie. Default: `sid`. */
+  name?: string;
+  /** Absolute lifetime of a session, in seconds. Default: 86400. */
+  maxAge?: number;
+  /** Capacity of the in-memory store before evicting sessions. Default: 10000. */
+  maxSessions?: number;
+  /** External store hooks; when omitted the in-memory store is used. */
+  store?: SessionStore;
+  /** Timeout of the external store hooks, in milliseconds. Default: 5000. */
+  storeTimeout?: number;
+  /** Attributes of the session cookie. */
+  cookie?: SessionCookieOptions;
+}
+
+/**
+ * Source of the CSRF token.
+ *
+ * `session` stores the token in the server-side session (default when sessions
+ * are enabled). `cookie` uses a double-submit cookie (default otherwise).
+ */
+export type CsrfMode = 'session' | 'cookie';
+
+/**
+ * Configuration of the CSRF protection of unsafe methods (`POST`, `PUT`,
+ * `PATCH` and `DELETE`). Requests authenticated by a header credential and
+ * routes with `csrf: false` are exempt.
+ */
+export interface CsrfOptions {
+  /** Default: `session` when sessions are enabled, `cookie` otherwise. */
+  mode?: CsrfMode;
+  /** Header carrying the token. Default: `x-csrf-token`. */
+  header?: string;
+  /** Body field carrying the token. Default: `_csrf`. */
+  field?: string;
+  /** Cookie used in `cookie` mode. */
+  cookie?: SessionCookieOptions & {
+    /** Name of the CSRF cookie. Default: `csrf_token`. */
+    name?: string;
+  };
 }
 
 export interface SecurityOptions {
@@ -577,6 +787,14 @@ export interface SecurityOptions {
    */
   requestId?: boolean;
   auth?: AuthOptions;
+  /** Enables server-side sessions. `true` uses the default options. */
+  session?: boolean | SessionOptions;
+  /**
+   * Enables CSRF protection for unsafe methods. Enabled automatically with
+   * sessions (session mode). `false` disables it globally; `true` or an object
+   * enables it (cookie mode when sessions are disabled).
+   */
+  csrf?: boolean | CsrfOptions;
   tls?: TlsOptions;
   /**
    * Proxies allowed to describe the client with `X-Forwarded-For`.
@@ -621,6 +839,8 @@ export interface RouteOptions {
   params?: FieldsSchema;
   validation?: ValidationOptions;
   auth?: RouteAuth;
+  /** Overrides the global CSRF protection for this route. */
+  csrf?: boolean;
   before?: BeforeHook | BeforeHook[];
   after?: AfterHook | AfterHook[];
 }
@@ -791,6 +1011,7 @@ export interface RouteValidation {
 export interface RouteDefinition extends RouteValidation {
   handler?: RouteHandler;
   auth?: RouteAuth;
+  csrf?: boolean;
   before?: BeforeHook | BeforeHook[];
   after?: AfterHook | AfterHook[];
   [method: string]: any;
@@ -801,6 +1022,7 @@ export interface RouteDefinition extends RouteValidation {
  */
 export interface GroupOptions {
   auth?: RouteAuth;
+  csrf?: boolean;
   before?: BeforeHook | BeforeHook[];
   after?: AfterHook | AfterHook[];
 }

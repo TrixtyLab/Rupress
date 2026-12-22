@@ -135,26 +135,33 @@ Every handler receives a single object:
 
 ```js
 'GET /orders/:id': (ctx) => {
-  ctx.method;   // 'GET'
-  ctx.path;     // '/orders/42' (raw)
-  ctx.pathname; // '/orders/42' (decoded)
-  ctx.params;   // { id: '42' }
-  ctx.query;    // { page: '2', filter: 'active' }
-  ctx.queryAll; // { page: ['2'], filter: ['active'] }
-  ctx.headers;  // { 'content-type': 'application/json', ... }
-  ctx.body;     // the parsed body (object, string or null)
-  ctx.rawBody;  // the body without parsing
-  ctx.json();   // parses the body as JSON
-  ctx.user;     // { name, permissions } when the authentication layer is enabled
+  ctx.method;      // 'GET'
+  ctx.path;        // '/orders/42' (raw)
+  ctx.pathname;    // '/orders/42' (decoded)
+  ctx.params;      // { id: '42' }
+  ctx.query;       // { page: '2', filter: 'active' }
+  ctx.queryAll;    // { page: ['2'], filter: ['active'] }
+  ctx.headers;     // { 'content-type': 'application/json', ... }
+  ctx.cookies;     // { sid: '...' } parsed from the Cookie header
+  ctx.body;        // the parsed body (object, string or null)
+  ctx.rawBody;     // the body without parsing
+  ctx.files;       // uploaded files of a multipart request ([] otherwise)
+  ctx.session;     // the server-side Session, or null when sessions are disabled
+  ctx.user;        // { name, permissions } when authenticated
+  ctx.json();      // parses the body as JSON
+  ctx.csrfToken(); // the CSRF token (issued lazily), or null when CSRF is disabled
 }
 ```
 
 - `params` and `query` are **percent-decoded** (`%20` becomes a space); `ctx.path` keeps the raw
   path and `ctx.pathname` exposes the decoded one.
-- The body is parsed as JSON when `content-type` includes `application/json`, and as a plain
-  object when it is `application/x-www-form-urlencoded`; otherwise it is delivered as a string.
+- The body is parsed as JSON when `content-type` includes `application/json`, as a plain object
+  for `application/x-www-form-urlencoded` and for the text fields of `multipart/form-data`
+  (uploaded files are exposed in `ctx.files`); otherwise it is delivered as a string.
 - The values of `query` and `params` arrive as **strings**; when you declare a type in the
   validation schema they are converted to that type.
+- Handlers can write cookies with `ctx.setCookie(name, value, options)` and
+  `ctx.clearCookie(name, options)` in addition to returning a response.
 
 ## Errors
 
@@ -205,8 +212,46 @@ await serve(3000, {
 });
 ```
 
-The credentials are verified in Rust, without a round trip to JavaScript. See
-[Authentication](./authentication.md).
+The credentials are verified in Rust, without a round trip to JavaScript. Database-backed API
+keys and opaque bearer tokens can be validated with `security.auth.provider`, and
+`security.auth.resolveUser(user, source)` refreshes or revokes an identity on every request.
+JWT supports `HS256`, `RS256` and `ES256` and is intended for services, system jobs and
+high-rank administrators. See [Authentication](./authentication.md).
+
+## Sessions, cookies and CSRF
+
+Browser users belong in server-side sessions, enabled with `security.session`:
+
+```js
+import { serve, noContent } from "@trixtylab/rupress";
+
+await serve(3000, {
+  security: { session: true }, // CSRF protection is enabled automatically (session mode)
+
+  "POST /login": ({ body, session }) => {
+    session.login({ name: body.name, permissions: ["posts:read"] });
+    return { ok: true };
+  },
+  "GET /me": ({ session }) => session.user,
+  "POST /logout": ({ session }) => {
+    session.destroy();
+    return noContent();
+  },
+});
+```
+
+- `ctx.session` is issued lazily: no cookie is sent until the handler mutates it.
+  `session.login(user)` rotates the identifier and CSRF token, `session.regenerate()` starts a
+  fresh session and `session.destroy()` (alias `session.logout()`) clears it. `get`, `set`,
+  `delete` and `clear` manage its JSON data.
+- `security.session.store` persists sessions in any database or Redis through
+  `load`/`save`/`destroy` hooks; without it the in-memory store is used.
+- CSRF validates `POST`, `PUT`, `PATCH` and `DELETE` using the `x-csrf-token` header or the
+  `_csrf` body field. The token is issued by `ctx.csrfToken()`; requests authenticated by a
+  header credential and routes with `csrf: false` are exempt.
+- Without sessions, `security.csrf: true` uses double-submit cookie mode.
+
+See [Security](./security.md) for every option and [API reference](./api.md) for the context API.
 
 ## The imperative API
 
@@ -231,6 +276,9 @@ await app.close(); // waits for the active connections and stops the server
 - [API reference](./api.md) — every schema option.
 - [HTTP statuses](./http-statuses.md) — the registry and the helpers.
 - [Declarative validation](./validation.md) — delegate the validations to the server.
-- [Authentication](./authentication.md) — API keys, JWT and permissions.
+- [Authentication](./authentication.md) — API keys, JWT, database hooks and permissions.
 - [React, Vite and SPAs](./frontend.md) — serve a complete frontend.
+- [Security](./security.md) — limits, sessions, cookies, CSRF, multipart and error mapping.
+- [Architecture](./architecture.md) — the Rust/JavaScript split and the hook bridge.
+- [Development](./development.md) — build, tests and contributing.
 - [Limitations](./limitations.md) — what the server does not cover.

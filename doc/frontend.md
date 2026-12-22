@@ -148,6 +148,9 @@ upstream, and the hop-by-hop headers (`Connection`, `Transfer-Encoding`, `Conten
 never forwarded. The upstream response is buffered with a 32 MiB cap, a 5 s connect timeout and
 a 30 s read timeout.
 
+The request body is forwarded **untouched**, including `multipart/form-data`: multipart parsing
+only happens for matched application routes.
+
 ### The resolution order
 
 | Order  | Source                            | Answered by         |
@@ -317,5 +320,8 @@ export default defineConfig({
   representation when a precompressed sibling or dynamic compression is used.
 - The browser security headers are attached to the static and SPA responses; `security.headers`
   configures or disables them (see [Security](./security.md)).
+- When `security.auth` is enabled, static files, proxy routes and the SPA fallback are protected
+  too: a valid header credential or session user is needed unless `allowAnonymous: true`.
+  Sessions, cookies and CSRF are documented in [Security](./security.md).
 
 See [Limitations](./limitations.md) for the rest of the static and SPA constraints.

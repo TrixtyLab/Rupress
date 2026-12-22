@@ -1,8 +1,11 @@
 # Authentication
 
-rupress ships with an authentication and authorization layer that runs **in Rust**, without a
-round trip to JavaScript: the credentials are verified before the request reaches the handler
-and the identity is delivered in the request context.
+rupress ships with an authentication and authorization layer that runs **in Rust**: static API
+keys and JWTs are verified before the request reaches the handler, and the identity is delivered
+in the request context. When credentials live in a database or an opaque token needs custom
+validation, an async JavaScript hook (`provider`, `resolveUser`) bridges the gap without
+moving the credential check into every handler. Browser users can be authenticated with
+server-side [sessions](./security.md#sessions-and-cookies) instead.
 
 ---
 
@@ -47,6 +50,82 @@ apiKeys: {
 The comparison is done in **constant time**, so it cannot be timed to guess a key. The keys are
 indexed by their SHA-256 digest, so the raw secrets are never kept in memory and the lookup is
 O(1) regardless of how many keys are declared.
+
+### Database-backed credentials (`provider`)
+
+`security.auth.provider` validates credentials stored outside the configuration (a database,
+a secrets manager, an identity service) through an async (or synchronous) JavaScript hook:
+
+```js
+const sha256 = (value) => createHash("sha256").update(value).digest("hex");
+
+await serve(3000, {
+  security: {
+    auth: {
+      provider: async (credential) => {
+        if (credential.type === "apiKey") {
+          const row = await db.findApiKeyByHash(sha256(credential.apiKey));
+          return row ? { name: row.owner, permissions: row.permissions } : null;
+        }
+        // credential.type === "bearer": opaque token (three-part JWTs never reach here)
+        const session = await db.findServiceToken(credential.token);
+        return session ? { name: session.name, permissions: session.permissions } : null;
+      },
+    },
+  },
+});
+```
+
+The hook receives:
+
+| Credential               | Payload                                    | When it is called |
+| ------------------------ | ------------------------------------------ | ----------------- |
+| `x-api-key`              | `{ type: "apiKey", apiKey }`               | Only when the key is not in the static `apiKeys`. |
+| Opaque bearer token      | `{ type: "bearer", token }`                | When `Authorization: Bearer <token>` does not have the shape of a JWT. |
+| JWT-shaped bearer token  | —                                          | Never: a token with exactly three non-empty dot-separated segments is always verified statically in Rust. |
+
+- Static `apiKeys` take precedence over the provider, so they remain useful for bootstrap keys
+  and backward compatibility.
+- A JWT-shaped token is verified against `jwt.secret` / `jwt.publicKeys` / `jwt.jwks`. If it is
+  invalid or expired, the answer is `401`; the provider is never used as a fallback.
+- Returning `null` or `undefined` rejects the request with `401`
+  (`"The credential is not valid."`).
+- Invalid header credentials never fall back to the session cookie.
+- The hook applies to every request (including static files, proxy routes and the `404`) once
+  `security.auth` is enabled, because the layer is global.
+
+### Refreshing or revoking identities (`resolveUser`)
+
+`security.auth.resolveUser(user, source)` runs after a credential or a session user has been
+accepted, on **every** request that resolves a non-anonymous identity:
+
+```js
+auth: {
+  provider: loadUserFromDatabase,
+  async resolveUser(user, source) {
+    const current = await db.findUser(user.name);
+    if (!current || current.disabled) return null; // revoke access
+    return { name: current.name, permissions: current.permissions };
+  },
+}
+```
+
+- `source` is `"apiKey"`, `"bearer"`, `"jwt"` or `"session"`.
+- Returning `null` or `undefined` rejects the request with `401`
+  (`"The credential is not valid."`), which is how a session or a static API key can be revoked.
+- Returning a user object replaces the identity (name and permissions) used by the route
+  permissions and by `ctx.user`.
+
+### Hook timeout and errors
+
+Both hooks share `security.auth.hookTimeout` (milliseconds, default `5000`, positive integer):
+
+| Outcome | HTTP response |
+| --- | --- |
+| Hook exceeds `hookTimeout` | `503` with `"A required service timed out while processing the request."` |
+| Hook returns `null` / `undefined` | `401` with `"The credential is not valid."` |
+| Hook throws an `HttpError` | Its status and message are preserved. |
+| Hook throws anything else or returns an invalid shape | `500` with a generic message; details are logged to `stderr`. |
 
 ### Requests without credentials
 
@@ -192,6 +271,37 @@ The identity is taken from the claims:
 }
 ```
 
+> **JWT is for system access.** Use JSON Web Tokens for services, system jobs, CLI tools and
+> high-rank administrators, not for regular browser users. Browser sessions belong in
+> [server-side sessions](./security.md#sessions-and-cookies), which are revocable and ship with
+> CSRF protection.
+
+---
+
+## Sessions as an identity source
+
+When `security.session` is enabled, the user attached to the session with `session.login(user)`
+authenticates the request without a header credential. The session cookie identifies the
+session; Rust loads it (from memory or the external store) before resolving the identity.
+
+The precedence is:
+
+1. A header credential (`x-api-key` or `Authorization`), verified statically or through
+   `provider` / `jwt`. An invalid header credential is rejected with `401` and never falls back
+   to the session.
+2. A valid session user.
+3. Anonymous access, only when the route is `public` or `auth.allowAnonymous` is `true`.
+4. Otherwise `401` (`"Authentication is required."`).
+
+When `security.auth` is not configured, header credentials are ignored, but an authenticated
+session user is still exposed as `ctx.user` (and goes through `resolveUser` if configured).
+Route permissions are always enforced against the resolved identity, whether it came from a
+header or a session.
+
+`resolveUser` also runs for session users (`source: "session"`), so returning `null` revokes the
+session identity on the next request; the session cookie itself remains until `session.destroy()`
+or expiration.
+
 ---
 
 ## Permissions
@@ -252,9 +362,15 @@ When the authentication layer is disabled, `ctx.user` is `null`.
 | Situation                | Status             | Message                                                              |
 | ------------------------ | ------------------ | -------------------------------------------------------------------- |
 | No credentials           | `401 Unauthorized` | `Authentication is required.`                                        |
-| Unknown API key          | `401 Unauthorized` | `The credential is not valid.`                                       |
+| Unknown API key / provider rejected | `401 Unauthorized` | `The credential is not valid.`                             |
 | Invalid or expired token | `401 Unauthorized` | `The credential is not valid.` / `The credential has expired.`       |
+| `resolveUser` returned null | `401 Unauthorized` | `The credential is not valid.`                                     |
+| Hook timed out           | `503 Service Unavailable` | `A required service timed out while processing the request.`   |
+| Hook failed / invalid result | `500 Internal Server Error` | Generic message; details are logged to `stderr`.        |
 | Missing permissions      | `403 Forbidden`    | `The identity does not have the permissions required by this route.` |
+
+A `403` is also answered by CSRF validation (`"The CSRF token is missing or invalid."`) before
+the handler runs; see [Security](./security.md#csrf-protection).
 
 ---
 
@@ -316,7 +432,8 @@ app.group(
   no remote JWKS (`jwksUri` is rejected) and no automatic rotation.
 - The API keys are hashed at startup, so adding thousands of them does not slow the lookup.
   The JWT secret is compared in constant time.
-- There is no session or cookie support: the layer is designed for APIs and machine to machine
-  traffic.
-- Credentials are only read from headers. There is no revocation list for JWT; see
-  [Limitations](./limitations.md).
+- Browser sessions are supported through `security.session` (server-side, with CSRF
+  protection); see [Security](./security.md#sessions-and-cookies).
+- Credentials are read from the `x-api-key` and `Authorization` headers, or from the session
+  cookie when sessions are enabled. There is no query-string credential, no JWT revocation list
+  (use `resolveUser` with `provider`/sessions instead) and no refresh-token flow.

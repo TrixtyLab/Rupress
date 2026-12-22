@@ -13,6 +13,10 @@ match the contract. The handler does not have to repeat the same checks on every
 | `query`  | The **query string**     | On every method                   |
 | `params` | The **route parameters** | On every method                   |
 
+`fields` validates the parsed body: JSON, `application/x-www-form-urlencoded` and the text
+fields of a `multipart/form-data` request. The uploaded files of a multipart request are
+exposed in `ctx.files` and are not part of the schema.
+
 ```js
 await serve(3000, {
   "/posts/:id": {

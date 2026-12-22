@@ -79,7 +79,7 @@ pnpm test:protocol        # one suite
 The runner (`test/run.js`) executes every suite and summarizes the result:
 
 ```
-Suites: 11/11 passed
+Suites: 12/12 passed
 Tests:  <n> passed, 0 failed
 ```
 
@@ -87,8 +87,8 @@ The runner prints the exact number of tests; it grows as the suite is extended.
 
 | File                         | Covers                                                                                                                                                                                                                            |
 | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `test/api.test.js`           | The public exports, the hierarchy of the status classes, the metadata of the package, the build output, the type declarations and the workflows.                                                                                  |
-| `test/config.test.js`        | The detection of the misconfigurations: invalid ports, invalid routes (including nested verbs, unknown options and unknown field types), duplicated routes, missing directories, invalid schemas, invalid upstreams and the warnings of the configuration. |
+| `test/api.test.js`           | The public exports, the hierarchy of the status classes, the metadata of the package, the build output and the type declarations.                                                                                              |
+| `test/config.test.js`        | The detection of the misconfigurations: invalid ports, invalid routes (including nested verbs, unknown options and unknown field types), duplicated routes, missing directories, invalid schemas, invalid upstreams, the documentation links and the warnings of the configuration. |
 | `test/protocol.test.js`      | The HTTP protocol: the methods, CORS, the bodies, the chunked encoding, `100-continue`, the MIME types, the malformed requests and the limits of the connection.                                                                  |
 | `test/auth.test.js`          | The complete matrix of the authentication: API keys, JWT (including the `alg: none` attack, the tampered payload and the expired tokens), the permissions of the routes and the anonymous access.                                 |
 | `test/validation.test.js`    | The complete matrix of the declarative validation: every type, the required fields, the defaults, the constraints, the nested schemas, the custom messages and the delegated statuses.                                            |
@@ -98,6 +98,7 @@ The runner prints the exact number of tests; it grows as the suite is extended.
 | `test/features.test.js`      | The extensions: `ETag`/`304`/`Last-Modified`, `Range`/`206`/`416`, the nested `index.html`, `.well-known`, the configurable static limit, the proxy rewrites and timeouts, `X-Forwarded-For`, the configurable CORS, the public routes, the per-route hooks, the URL-encoded forms, `pathname`/`queryAll`, the `App` parity and `close()`, `patternFlags`, `collectErrors`, the non-mutating validation and `trustProxy`. |
 | `test/security.test.js`      | The API keys, the route permissions, the rate limit per key and the HTTPS proxy.                                                                                                                                                  |
 | `test/advanced.test.js`      | The newer features: array `items`/`uniqueItems` and non-mutating validation, IP allow/deny rules with `trustProxy`, configurable security headers, proxy forwarding headers, precompressed files and dynamic static compression, opt-in signal handling, asymmetric JWT (`RS256`/`ES256`, allowlist, `publicKeys`/`jwks`, `jwksUri` rejection), access logs, request IDs and route groups. |
+| `test/state.test.js`         | The stateful features: session lifecycle and persistence (in-memory and external store hooks with `node:sqlite`), session cookies and cookie options, CSRF protection in session and cookie modes (header and body fields, route/group opt-out, header-authenticated exemptions), cookies API, multipart parsing and proxy pass-through, `security.auth.provider` and `resolveUser` hooks, session identities and configuration validation. |
 
 Every suite starts real servers on **ephemeral ports** and uses `fetch` and `node:http` as
 clients, so they verify the observable behaviour and not the internal implementation.
@@ -129,6 +130,11 @@ OPENSSL_PATH=/usr/bin/openssl pnpm test
 - Edit the code in `src/js/` or `src/server/`.
 - Run `pnpm build` to recompile the native addon (only when you touched Rust).
 - Run `pnpm test` to verify.
+- Run `cargo clippy --manifest-path ./src/server/Cargo.toml --all-targets -- -D warnings` before
+  opening a pull request; CI runs the same gate.
+
+> The new authentication and session hooks are plain JavaScript functions; they can be async
+> and must resolve to JSON-serializable values (`undefined` is treated as `null`).
 
 > `dist/` is **not** versioned: it is always regenerated with `pnpm build`. If you edit
 > JavaScript and want to try it without recompiling, you can import it directly from `src/js/`.
@@ -148,7 +154,7 @@ OPENSSL_PATH=/usr/bin/openssl pnpm test
 ## Checks
 
 ```bash
-cargo clippy --manifest-path ./src/server/Cargo.toml   # without warnings
+cargo clippy --manifest-path ./src/server/Cargo.toml --all-targets -- -D warnings
 cargo fmt --manifest-path ./src/server/Cargo.toml      # formats the code
 pnpm test
 ```

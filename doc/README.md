@@ -11,9 +11,9 @@ declarative JavaScript API.
 | 2 | [API reference](./api.md) | `serve()`, the `App` class, the schema options and the request context. |
 | 3 | [HTTP statuses](./http-statuses.md) | The five categories, the complete registry and the helpers. |
 | 4 | [Declarative validation](./validation.md) | Describe the expected fields and delegate the errors. |
-| 5 | [Authentication](./authentication.md) | API keys, JWT and per route permissions. |
+| 5 | [Authentication](./authentication.md) | API keys, JWT, database hooks, sessions identity and per route permissions. |
 | 6 | [React, Vite and SPAs](./frontend.md) | Static files, fallback, caching, proxy and WebSocket. |
-| 7 | [Security](./security.md) | The active protections, their defaults and the tunable limits. |
+| 7 | [Security](./security.md) | The active protections (including sessions, cookies, CSRF and multipart), their defaults and limits. |
 | 8 | [Architecture](./architecture.md) | The split between Rust and JavaScript and the build pipeline. |
 | 9 | [Development](./development.md) | Building, running the tests and contributing. |
 | 10 | [Limitations](./limitations.md) | What the server does not do, and what to use instead. |

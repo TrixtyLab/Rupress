@@ -76,6 +76,8 @@ await serve(3000, {
       },
       allowAnonymous: false,
     },
+    session: { maxAge: 86400, cookie: { secure: true } },
+    csrf: true,
     tls: { ca: readFileSync("./ca.pem", "utf8") },
   },
 });
@@ -91,7 +93,9 @@ await serve(3000, {
 | `proxyHeaders`    | `boolean`           | `true`             | Adds `X-Forwarded-Host`, `X-Forwarded-Proto` and `Forwarded` when proxying and strips incoming forwarding headers. |
 | `accessLog`       | `boolean`           | `false`            | Writes one `METHOD PATH STATUS DURATIONms` line per response to `stderr`. |
 | `requestId`       | `boolean`           | `false`            | Sanitizes or generates `X-Request-Id`, echoes it and logs it.        |
-| `auth`            | `object`            | —                  | The authentication layer (API keys, JWT, anonymous access). See [Authentication](./authentication.md). |
+| `auth`            | `object`            | —                  | The authentication layer (API keys, JWT, database hooks, anonymous access). See [Authentication](./authentication.md). |
+| `session`         | `boolean \| object` | disabled           | Enables server-side sessions (`name`, `maxAge`, `maxSessions`, `store`, `storeTimeout`, `cookie`). `true` uses the defaults. |
+| `csrf`            | `boolean \| object` | auto with sessions | CSRF protection. Enabled automatically with sessions; `true` enables cookie mode without sessions; `false` disables it globally; an object tunes `mode`, `header`, `field` and `cookie`. |
 | `tls`             | `object`            | —                  | The TLS options of the proxy (`ca`, `insecure`, `roots`).            |
 | `trustProxy`      | `boolean \| string \| string[]` | `false` | Proxies allowed to set the client address with `X-Forwarded-For`.    |
 
@@ -115,6 +119,94 @@ await serve(3000, {
 A preflight is only answered when the request is `OPTIONS`, carries an `Origin` and an
 `Access-Control-Request-Method` header. A bare `OPTIONS` still reaches the routes. The preflight
 runs before the authentication check, after the rate limit.
+
+### Sessions, cookies and CSRF
+
+```js
+await serve(3000, {
+  security: {
+    session: {
+      name: "sid",                        // cookie name
+      maxAge: 86400,                      // absolute lifetime, seconds
+      maxSessions: 10000,                 // in-memory store capacity
+      storeTimeout: 5000,                 // external store hook timeout, ms
+      cookie: { httpOnly: true, secure: true, sameSite: "Lax", path: "/", domain: undefined },
+      store: {                            // optional external store (sync or async)
+        async load({ id }) { /* entry | null */ },
+        async save(entry) { /* upsert */ },
+        async destroy({ id }) { /* delete */ },
+      },
+    },
+    csrf: {
+      mode: "session",                    // 'session' (needs sessions) | 'cookie'
+      header: "x-csrf-token",
+      field: "_csrf",
+      cookie: { name: "csrf_token", httpOnly: false, secure: false, sameSite: "Lax" },
+    },
+  },
+});
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `session.name` | `string` | `'sid'` | Session cookie name. |
+| `session.maxAge` | `number` | `86400` | Absolute session lifetime in seconds. |
+| `session.maxSessions` | `number` | `10000` | Capacity of the in-memory store. |
+| `session.store` | `SessionStore` | in-memory | `{ load({ id }), save(entry), destroy?({ id }) }`, sync or async. Entries are `{ id, data, user, csrfToken, expiresAt, createdAt }` (timestamps in ms). |
+| `session.storeTimeout` | `number` | `5000` | External store hook timeout in milliseconds. |
+| `session.cookie` | `object` | `httpOnly: true`, `secure: false`, `sameSite: 'Lax'`, `path: '/'` | Cookie attributes of the session (`httpOnly`, `secure`, `sameSite`, `path`, `domain`). |
+| `csrf.mode` | `'session' \| 'cookie'` | `'session'` with sessions, `'cookie'` otherwise | Where the expected CSRF token lives. `'session'` requires sessions. |
+| `csrf.header` / `csrf.field` | `string` | `'x-csrf-token'` / `'_csrf'` | Header and body field that carry the token. |
+| `csrf.cookie` | `object` | name `'csrf_token'`, `httpOnly: false`, `secure: false`, `sameSite: 'Lax'`, `path: '/'` | CSRF cookie options (cookie mode). |
+
+- The session (`ctx.session`) is issued lazily on the first mutation and persists on every
+  handler outcome. `session.login(user)` rotates the id and CSRF token, keeps the data and sets
+  `session.user`; `session.regenerate()` starts a fresh session; `session.destroy()` (alias
+  `logout()`) deletes it and clears the cookie; `get`, `set`, `delete` and `clear` manage the
+  data (JSON, at most 64 KiB).
+- CSRF validates `POST`, `PUT`, `PATCH` and `DELETE` unless the request is authenticated by a
+  header credential or the route/group declares `csrf: false`. The header takes precedence over
+  the body field; a missing or wrong token answers `403` (`"The CSRF token is missing or invalid."`).
+  Session mode is enabled automatically with sessions; `security.csrf: false` disables it.
+- `ctx.csrfToken()` returns the token, creating it (and its cookie in cookie mode) on demand;
+  it returns `null` when CSRF is disabled.
+- `ctx.cookies` contains the parsed `Cookie` header. `ctx.setCookie(name, value, options)` and
+  `ctx.clearCookie(name, options)` add `Set-Cookie` headers; options are `path` (default `'/'`),
+  `domain`, `maxAge` (seconds), `expires`, `httpOnly`, `secure` and `sameSite`.
+- External store failures map to `503` on timeout, preserve the status of a thrown `HttpError`
+  and answer a generic `500` for other errors or invalid entries. See
+  [Security](./security.md#sessions-and-cookies).
+
+### Authentication hooks
+
+`security.auth.provider` and `security.auth.resolveUser` are optional async JavaScript hooks
+used when credentials live in a database or identities need refreshing/revocation;
+`security.auth.hookTimeout` (ms, default `5000`) bounds both.
+
+```js
+security: {
+  auth: {
+    hookTimeout: 5000,
+    async provider(credential) {
+      // credential: { type: 'apiKey', apiKey } | { type: 'bearer', token }
+      return loadUser(credential); // { name, permissions } or null
+    },
+    async resolveUser(user, source) {
+      // source: 'apiKey' | 'bearer' | 'jwt' | 'session'
+      return refreshUser(user); // { name, permissions } or null to reject with 401
+    },
+  },
+}
+```
+
+- Static `apiKeys` are checked first, then `provider`. JWT-shaped bearer tokens (three non-empty
+  dot-separated segments) are always verified statically in Rust and never delegated to
+  `provider`; opaque bearer tokens are delegated.
+- Returning `null`/`undefined` from either hook rejects with `401`; invalid header credentials
+  never fall back to the session.
+- When sessions are enabled, a valid session user authenticates the request after header
+  credentials. `resolveUser` runs for every resolved non-anonymous identity, including session
+  users (`source: 'session'`). See [Authentication](./authentication.md#sessions-as-an-identity-source).
 
 ### Static files: limits and delivery
 
@@ -230,6 +322,28 @@ await serve(3000, {
 A `before` hook that returns a value answers the request without running the handler. Hooks can
 also be arrays; they run in declaration order.
 
+### Multipart form data
+
+A `multipart/form-data` request to a matched route is parsed before the handler runs (proxy
+routes receive the raw bytes untouched):
+
+```js
+await serve(3000, {
+  "POST /upload": ({ body, files, rawBody }) => ({
+    title: body.title,                 // text fields; repeated fields become arrays
+    file: files[0]?.filename,
+    contentType: files[0]?.contentType,
+    size: files[0]?.size,              // files[0].data is a Buffer
+  }),
+});
+```
+
+- `ctx.body` contains the text fields of the form (repeated names become arrays).
+- `ctx.files` contains `{ field, filename, contentType, data, size }` for each upload.
+- `ctx.rawBody` keeps the raw request body (string, or `null` when it is not valid UTF-8).
+- A malformed body or boundary answers `400`; exceeding `security.maxBodySize` answers `413`.
+- The multipart payload is buffered in memory within `security.maxBodySize`.
+
 ### Route groups
 
 `group(prefix, options, routes)` (or its shorthand `group(prefix, routes)`) builds a route map
@@ -260,6 +374,7 @@ await serve(3000, {
   - Every `anyOf` declared by a group or by the route is an **additional** constraint: the
     identity must satisfy at least one permission of each `anyOf`.
   - A route `public` overrides the group `public`; otherwise the group value applies.
+- A group can share `csrf: false` (or `true`); a route `csrf` value overrides the group one.
 - Hooks run global → outer group → inner group → route on the way in, and in reverse order on
   the way back. A group `before` hook that returns a value short-circuits the later hooks and
   the handler.
@@ -376,6 +491,10 @@ requests are accepted, but a forged or expired credential is still rejected:
 app.get("/health", () => ({ ok: true }), { auth: { public: true } });
 ```
 
+`RouteOptions` also accepts `csrf: false` to exempt a route from CSRF validation, and `app`
+methods accept the same `fields`, `query`, `params`, `validation`, `auth`, `before` and `after`
+options as the declarative schema.
+
 ## The request context
 
 | Property    | Type             | Description                                                                             |
@@ -387,13 +506,20 @@ app.get("/health", () => ({ ok: true }), { auth: { public: true } });
 | `query`     | `object`         | The query string, decoded; a repeated key keeps its last value.                         |
 | `queryAll`  | `object`         | Every value of every query key (`{ tag: ['a', 'b'] }`), so repeated keys are not lost.  |
 | `headers`   | `object`         | The headers, in lowercase.                                                              |
-| `body`      | `any`            | The parsed body (object if it is JSON or a URL-encoded form, string if it is not, `null` when there is none). |
+| `body`      | `any`            | The parsed body (object for JSON, URL-encoded or multipart text fields; string otherwise; `null` when there is none). |
 | `rawBody`   | `string \| null` | The body without parsing.                                                               |
+| `cookies`   | `object`         | The parsed `Cookie` header (`{ name: 'value' }`).                                       |
+| `session`   | `Session \| null` | The server-side session when `security.session` is enabled.                            |
+| `files`     | `MultipartFile[]` | Uploaded files from a `multipart/form-data` request (`field`, `filename`, `contentType`, `data`, `size`). |
 | `user`      | `object \| null` | The identity of the client: `{ name, permissions }`.                                    |
 | `json()`    | `any`            | Parses the body as JSON.                                                                |
+| `csrfToken()` | `string \| null` | Returns (and lazily issues) the CSRF token; `null` when CSRF is disabled.             |
+| `setCookie()` | `void`         | `setCookie(name, value, options?)` appends a `Set-Cookie` header.                       |
+| `clearCookie()` | `void`       | `clearCookie(name, options?)` appends an expired `Set-Cookie` header.                   |
 
 `ctx.body` is an accessor: you can read it and assign it (`ctx.body = { ...ctx.body, extra: 1 }`).
-A URL-encoded form is parsed into a plain object; a repeated key becomes an array.
+A URL-encoded form is parsed into a plain object; a repeated key becomes an array. A multipart
+form exposes its text fields in `ctx.body` and its files in `ctx.files`.
 
 ## Routing
 
@@ -520,3 +646,28 @@ The modules are also available separately:
 import { HttpError } from "@trixtylab/rupress/http";
 import { HttpError } from "@trixtylab/rupress/errors";
 ```
+
+## TypeScript
+
+The package includes its own declarations; no `@types` package is needed.
+
+```ts
+import {
+  serve,
+  type RequestContext,
+  type ServerSchema,
+} from "@trixtylab/rupress";
+
+const schema: ServerSchema = {
+  "GET /health": () => ({ ok: true }),
+  "GET /users/:id": (ctx: RequestContext) => ({ id: ctx.params.id }),
+};
+
+const server = await serve(3000, schema);
+```
+
+`RequestContext`, `RouteHandler`, `RouteOptions`, `ServerSchema`, `ServerInstance`,
+`SecurityOptions`, `AuthOptions`, `CorsOptions`, `StaticOptions`, `ProxyRoutes`, `CloseResult`,
+`FieldOptions`, `HttpStatus`, `Session`, `SessionOptions`, `SessionStore`, `CsrfOptions`,
+`CookieOptions`, `AuthProvider`, `ResolveUserHook` and `MultipartFile`, plus every response
+class, are exported from `dist/index.d.ts`.

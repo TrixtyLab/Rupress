@@ -31,6 +31,8 @@ ipnet = "2"
 ring = "0.17"
 flate2 = "1"
 brotli = "8"
+multer = "3"
+futures-util = "0.3"
 
 [build-dependencies]
 napi-build = "2.1"

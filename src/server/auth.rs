@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -60,7 +60,7 @@ pub const SUPPORTED_JWT_ALGORITHMS: &[&str] = &["HS256", "RS256", "ES256"];
 /**
  * Configuration of the authentication layer.
  */
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct AuthConfig {
     pub enabled: bool,
     /// The keys are indexed by the SHA-256 digest of their value, so the raw
@@ -74,6 +74,41 @@ pub struct AuthConfig {
     pub jwt_issuer: Option<String>,
     pub jwt_audience: Option<String>,
     pub allow_anonymous: bool,
+    /// Whether the asynchronous `provider` hook is registered.
+    pub provider: bool,
+    /// Whether the asynchronous `resolveUser` hook is registered.
+    pub resolve_user: bool,
+    /// Timeout of the asynchronous authentication hooks.
+    pub hook_timeout: Duration,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_keys: HashMap::new(),
+            jwt_secret: None,
+            jwt_algorithms: Vec::new(),
+            jwt_keys: Vec::new(),
+            jwt_issuer: None,
+            jwt_audience: None,
+            allow_anonymous: false,
+            provider: false,
+            resolve_user: false,
+            hook_timeout: Duration::from_millis(5_000),
+        }
+    }
+}
+
+/**
+ * The credential carried by the headers of a request.
+ */
+#[derive(Clone, Debug)]
+pub enum HeaderCredential {
+    /// The value of `x-api-key`.
+    ApiKey(String),
+    /// The bearer token (with or without the `Bearer` scheme).
+    Bearer { token: String, jwt_shaped: bool },
 }
 
 /**
@@ -81,8 +116,6 @@ pub struct AuthConfig {
  */
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthError {
-    /// No credential was provided.
-    Missing,
     /// The credential is not valid.
     Invalid,
     /// The credential has expired.
@@ -525,6 +558,60 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|value| value.to_str().ok())
 }
 
+/**
+ * Whether a bearer token has the three non-empty segments of a JSON Web Token.
+ *
+ * Tokens with this shape are always verified statically: an invalid or expired
+ * JWT is rejected instead of being delegated to the database provider.
+ */
+pub fn is_jwt_shaped(token: &str) -> bool {
+    let mut count = 0;
+
+    for segment in token.split('.') {
+        if segment.is_empty() {
+            return false;
+        }
+        count += 1;
+    }
+
+    count == 3
+}
+
+/**
+ * Extracts the credential carried by the headers, if any.
+ *
+ * The API key takes precedence over the authorization header. Empty values are
+ * ignored so they cannot hide the other header.
+ */
+pub fn extract_header_credential(headers: &HeaderMap) -> Option<HeaderCredential> {
+    if let Some(key) = header(headers, "x-api-key") {
+        let key = key.trim();
+
+        if !key.is_empty() {
+            return Some(HeaderCredential::ApiKey(key.to_string()));
+        }
+    }
+
+    if let Some(authorization) = header(headers, "authorization") {
+        let authorization = authorization.trim();
+
+        // The authentication scheme is case insensitive (RFC 7235).
+        let token = match authorization.split_once(' ') {
+            Some((scheme, value)) if scheme.eq_ignore_ascii_case("bearer") => value.trim(),
+            _ => authorization,
+        };
+
+        if !token.is_empty() {
+            return Some(HeaderCredential::Bearer {
+                token: token.to_string(),
+                jwt_shaped: is_jwt_shaped(token),
+            });
+        }
+    }
+
+    None
+}
+
 impl AuthConfig {
     /**
      * Resolves and validates the JSON Web Token configuration at startup.
@@ -610,78 +697,19 @@ impl AuthConfig {
     }
 
     /**
-     * Extracts the identity of a request.
-     */
-    pub fn authenticate(&self, headers: &HeaderMap) -> Result<AuthUser, AuthError> {
-        if !self.enabled {
-            return Ok(AuthUser::default());
-        }
-
-        // The API key takes precedence over the bearer token. An empty key is
-        // ignored, so it does not hide a valid token.
-        if let Some(key) = header(headers, "x-api-key") {
-            let key = key.trim();
-
-            if !key.is_empty() {
-                return self.verify_api_key(key);
-            }
-        }
-
-        if let Some(authorization) = header(headers, "authorization") {
-            let authorization = authorization.trim();
-
-            // The authentication scheme is case insensitive (RFC 7235).
-            let token = match authorization.split_once(' ') {
-                Some((scheme, value)) if scheme.eq_ignore_ascii_case("bearer") => value.trim(),
-                _ => authorization,
-            };
-
-            if !token.is_empty() {
-                return self.verify_jwt(token);
-            }
-        }
-
-        if self.allow_anonymous {
-            return Ok(AuthUser::default());
-        }
-
-        Err(AuthError::Missing)
-    }
-
-    /**
      * Verifies an API key against the digest of every configured key.
      *
      * The comparison is a hash lookup, so the time taken does not depend on the
      * position of the valid key and the raw credentials are never stored.
      */
-    fn verify_api_key(&self, provided: &str) -> Result<AuthUser, AuthError> {
+    pub fn verify_api_key(&self, provided: &str) -> Option<AuthUser> {
         let digest = Sha256::digest(provided.as_bytes());
 
-        match self.api_keys.get(digest.as_slice()) {
-            Some(user) => Ok(AuthUser {
-                name: user.name.clone(),
-                permissions: user.permissions.clone(),
-                authenticated: true,
-            }),
-            None => Err(AuthError::Invalid),
-        }
-    }
-
-    /**
-     * Whether the request carries any credential, even an invalid one.
-     *
-     * It is used to distinguish an anonymous request from a forged credential:
-     * a public route accepts the former and rejects the latter.
-     */
-    pub fn has_credentials(&self, headers: &HeaderMap) -> bool {
-        let api_key = header(headers, "x-api-key")
-            .map(|value| !value.trim().is_empty())
-            .unwrap_or(false);
-        let authorization = header(headers, "authorization")
-            .map(|value| !value.trim().is_empty())
-            .unwrap_or(false);
-
-        api_key || authorization
+        self.api_keys.get(digest.as_slice()).map(|user| AuthUser {
+            name: user.name.clone(),
+            permissions: user.permissions.clone(),
+            authenticated: true,
+        })
     }
 
     /**
@@ -770,7 +798,7 @@ impl AuthConfig {
     /**
      * Verifies the signature and the claims of a JSON Web Token.
      */
-    fn verify_jwt(&self, token: &str) -> Result<AuthUser, AuthError> {
+    pub fn verify_jwt(&self, token: &str) -> Result<AuthUser, AuthError> {
         let mut segments = token.split('.');
         let header = segments.next().ok_or(AuthError::Invalid)?;
         let payload = segments.next().ok_or(AuthError::Invalid)?;
@@ -880,7 +908,7 @@ impl AuthConfig {
 /**
  * The permissions a route requires.
  */
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct RouteAuth {
     /// The user must have **all** of these permissions.
     pub permissions: Vec<String>,
@@ -891,6 +919,20 @@ pub struct RouteAuth {
     /// The route can be reached without credentials when the global
     /// authentication layer is enabled. Invalid credentials are still rejected.
     pub public: bool,
+    /// Whether the route enforces the CSRF protection on unsafe methods.
+    pub csrf: bool,
+}
+
+impl Default for RouteAuth {
+    fn default() -> Self {
+        Self {
+            permissions: Vec::new(),
+            any_of: Vec::new(),
+            any_of_groups: Vec::new(),
+            public: false,
+            csrf: true,
+        }
+    }
 }
 
 impl RouteAuth {

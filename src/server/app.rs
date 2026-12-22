@@ -10,14 +10,16 @@ use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
 use crate::auth::{parse_jwt_key, ApiKey, AuthConfig, RouteAuth};
+use crate::hooks::HookRuntime;
 use crate::proxy::{parse_upstream, ProxyRoute};
 use crate::router::{CorsConfig, MethodRouter};
 use crate::security::{parse_ip_rules, SecurityConfig, SecurityHeadersConfig, TrustProxy};
 use crate::server::{start_server, ServerHandle, ServerOptions, StaticConfig};
+use crate::session::{CsrfConfig, CsrfMode, SessionConfig, SessionStore};
 use crate::tls::TlsRootPolicy;
 use crate::types::{
-    HandlerTsfn, JsCloseResult, JsCorsOptions, JsProxyRoute, JsResponse, JsSecurityOptions,
-    JsStaticOptions,
+    HandlerTsfn, HookTsfn, JsCloseResult, JsCorsOptions, JsHookOutcome, JsProxyRoute, JsResponse,
+    JsSecurityOptions, JsStaticOptions,
 };
 
 /**
@@ -71,6 +73,9 @@ fn build_auth_config(auth: crate::types::JsAuthConfig) -> std::result::Result<Au
         jwt_issuer: auth.jwt_issuer,
         jwt_audience: auth.jwt_audience,
         allow_anonymous: auth.allow_anonymous.unwrap_or(false),
+        provider: auth.provider.unwrap_or(false),
+        resolve_user: auth.resolve_user.unwrap_or(false),
+        hook_timeout: Duration::from_millis(u64::from(auth.hook_timeout_ms.unwrap_or(5_000).max(1))),
     };
 
     config.finalize_jwt_config()?;
@@ -116,6 +121,9 @@ pub struct App {
     cache_max_age: u32,
     cache_immutable_max_age: u32,
     static_config: StaticConfig,
+    hook_dispatcher: Option<Arc<HookTsfn>>,
+    pending_hooks: Arc<Mutex<HashMap<u32, oneshot::Sender<JsHookOutcome>>>>,
+    next_hook_id: Arc<AtomicU32>,
     server: tokio::sync::Mutex<Option<ServerHandle>>,
 }
 
@@ -133,6 +141,9 @@ impl App {
             cache_max_age: 3600,
             cache_immutable_max_age: 31_536_000,
             static_config: StaticConfig::default(),
+            hook_dispatcher: None,
+            pending_hooks: Arc::new(Mutex::new(HashMap::new())),
+            next_hook_id: Arc::new(AtomicU32::new(1)),
             server: tokio::sync::Mutex::new(None),
         }
     }
@@ -190,6 +201,26 @@ impl App {
         }
         if let Some(auth) = options.auth {
             sec.auth = build_auth_config(auth).map_err(Error::from_reason)?;
+        }
+        if let Some(session) = options.session {
+            sec.session = SessionConfig::from_js(session).map_err(Error::from_reason)?;
+        }
+        if let Some(csrf) = options.csrf {
+            sec.csrf = CsrfConfig::from_js(csrf).map_err(Error::from_reason)?;
+        } else if options.disable_csrf == Some(true) {
+            sec.csrf = CsrfConfig::default();
+        }
+        if sec.session.enabled && !sec.csrf.enabled && options.disable_csrf != Some(true) {
+            sec.csrf = CsrfConfig {
+                enabled: true,
+                mode: CsrfMode::Session,
+                ..CsrfConfig::default()
+            };
+        }
+        if sec.csrf.enabled && sec.csrf.mode == CsrfMode::Session && !sec.session.enabled {
+            return Err(Error::from_reason(
+                "Invalid \"security.csrf\": the session mode requires security.session.",
+            ));
         }
         if let Some(tls) = options.tls {
             sec.tls.insecure = tls.insecure.unwrap_or(false);
@@ -282,6 +313,34 @@ impl App {
         Ok(())
     }
 
+    /**
+     * Registers the JavaScript function that runs the asynchronous hooks
+     * (`auth.provider`, `auth.resolveUser` and the external session store).
+     */
+    #[napi]
+    pub fn set_hook_dispatcher(&mut self, dispatcher: JsFunction) -> Result<()> {
+        let tsfn: HookTsfn =
+            dispatcher.create_threadsafe_function(4096, |ctx| Ok(vec![ctx.value]))?;
+        self.hook_dispatcher = Some(Arc::new(tsfn));
+        Ok(())
+    }
+
+    /**
+     * Delivers the outcome of a hook call to the pending HTTP request.
+     */
+    #[napi]
+    pub fn resolve_hook(&self, id: u32, outcome: JsHookOutcome) -> Result<()> {
+        let mut pending = self.pending_hooks.lock().map_err(|e| {
+            Error::from_reason(format!("Failed to acquire hooks lock: {}", e))
+        })?;
+
+        if let Some(tx) = pending.remove(&id) {
+            let _ = tx.send(outcome);
+        }
+
+        Ok(())
+    }
+
     #[napi]
     #[allow(clippy::too_many_arguments)]
     pub fn register_route(
@@ -293,6 +352,7 @@ impl App {
         any_of: Option<Vec<String>>,
         public: Option<bool>,
         any_of_groups: Option<Vec<Vec<String>>>,
+        csrf: Option<bool>,
     ) -> Result<()> {
         // The queue is bounded: if the JavaScript event loop is blocked, the pending
         // dispatches are rejected instead of growing the heap without limits.
@@ -314,6 +374,7 @@ impl App {
                     any_of: any_of.unwrap_or_default(),
                     any_of_groups: any_of_groups.unwrap_or_default(),
                     public: public.unwrap_or(false),
+                    csrf: csrf.unwrap_or(true),
                 },
             )
             .map_err(|e| Error::from_reason(format!("Failed to register route '{} {}': {}", method, path, e)))?;
@@ -323,32 +384,32 @@ impl App {
 
     #[napi]
     pub fn get(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>, public: Option<bool>) -> Result<()> {
-        self.register_route("GET".to_string(), path, handler, permissions, any_of, public, None)
+        self.register_route("GET".to_string(), path, handler, permissions, any_of, public, None, None)
     }
 
     #[napi]
     pub fn post(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>, public: Option<bool>) -> Result<()> {
-        self.register_route("POST".to_string(), path, handler, permissions, any_of, public, None)
+        self.register_route("POST".to_string(), path, handler, permissions, any_of, public, None, None)
     }
 
     #[napi]
     pub fn put(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>, public: Option<bool>) -> Result<()> {
-        self.register_route("PUT".to_string(), path, handler, permissions, any_of, public, None)
+        self.register_route("PUT".to_string(), path, handler, permissions, any_of, public, None, None)
     }
 
     #[napi]
     pub fn delete(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>, public: Option<bool>) -> Result<()> {
-        self.register_route("DELETE".to_string(), path, handler, permissions, any_of, public, None)
+        self.register_route("DELETE".to_string(), path, handler, permissions, any_of, public, None, None)
     }
 
     #[napi]
     pub fn patch(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>, public: Option<bool>) -> Result<()> {
-        self.register_route("PATCH".to_string(), path, handler, permissions, any_of, public, None)
+        self.register_route("PATCH".to_string(), path, handler, permissions, any_of, public, None, None)
     }
 
     #[napi]
     pub fn all(&mut self, path: String, handler: JsFunction, permissions: Option<Vec<String>>, any_of: Option<Vec<String>>, public: Option<bool>) -> Result<()> {
-        self.register_route("ALL".to_string(), path, handler, permissions, any_of, public, None)
+        self.register_route("ALL".to_string(), path, handler, permissions, any_of, public, None, None)
     }
 
     #[napi]
@@ -508,6 +569,13 @@ impl App {
             ));
         }
 
+        let hooks = Arc::new(HookRuntime::new(
+            self.hook_dispatcher.clone(),
+            self.pending_hooks.clone(),
+            self.next_hook_id.clone(),
+        ));
+        let sessions = Arc::new(SessionStore::new(sec_config.session.max_sessions));
+
         let (bound_port, handle) = start_server(
             addr,
             self.router.clone(),
@@ -520,6 +588,8 @@ impl App {
                 cache_max_age: self.cache_max_age,
                 cache_immutable_max_age: self.cache_immutable_max_age,
                 static_config: self.static_config.clone(),
+                hooks,
+                sessions,
             },
         )
         .await

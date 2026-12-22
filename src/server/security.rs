@@ -7,6 +7,7 @@ use hyper::header::HeaderMap;
 use ipnet::IpNet;
 
 use crate::auth::AuthConfig;
+use crate::session::{CsrfConfig, SessionConfig};
 use crate::tls::TlsConfig;
 
 /**
@@ -148,6 +149,8 @@ pub struct SecurityConfig {
     pub max_body_size: usize,
     pub headers: SecurityHeadersConfig,
     pub auth: AuthConfig,
+    pub session: SessionConfig,
+    pub csrf: CsrfConfig,
     pub tls: TlsConfig,
     pub trust_proxy: TrustProxy,
     /// When present, only the listed addresses and CIDR ranges are allowed.
@@ -186,6 +189,8 @@ impl Default for SecurityConfig {
             max_body_size: 10 * 1024 * 1024,
             headers: SecurityHeadersConfig::default(),
             auth: AuthConfig::default(),
+            session: SessionConfig::default(),
+            csrf: CsrfConfig::default(),
             tls: TlsConfig::default(),
             trust_proxy: TrustProxy::Disabled,
             allow_ips: None,

@@ -20,8 +20,92 @@ pub struct JsRequest {
     pub query_all: Option<HashMap<String, Vec<String>>>,
     pub headers: HashMap<String, String>,
     pub body: Option<String>,
+    /// Parsed `Cookie` header values (raw, first value wins).
+    pub cookies: Option<HashMap<String, String>>,
+    /// The session of the request, when sessions are enabled.
+    pub session: Option<JsSessionState>,
+    /// The CSRF state of the request, when CSRF protection is enabled.
+    pub csrf: Option<JsCsrfState>,
+    /// The text fields and files of a multipart request.
+    pub multipart: Option<JsMultipart>,
     /// The identity of the client, when the authentication layer is enabled.
     pub user: Option<JsUser>,
+}
+
+/**
+ * The state of a session exposed to JavaScript.
+ */
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct JsSessionState {
+    pub id: String,
+    pub is_new: bool,
+    /// The application data serialized as a JSON object.
+    pub data: String,
+    pub user: Option<JsUser>,
+    pub csrf_token: Option<String>,
+}
+
+/**
+ * The CSRF state exposed to JavaScript.
+ */
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct JsCsrfState {
+    /// `session` or `cookie`.
+    pub mode: String,
+    /// The token already present in the session or the cookie.
+    pub token: Option<String>,
+    pub cookie_name: String,
+    pub cookie_path: String,
+    pub cookie_domain: Option<String>,
+    pub cookie_http_only: bool,
+    pub cookie_secure: bool,
+    pub cookie_same_site: String,
+}
+
+/**
+ * A text field of a multipart request.
+ */
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct JsMultipartField {
+    pub name: String,
+    pub value: String,
+}
+
+/**
+ * A file uploaded through a multipart request.
+ */
+#[napi(object)]
+#[derive(Clone)]
+pub struct JsMultipartFile {
+    pub field: String,
+    pub filename: String,
+    pub content_type: Option<String>,
+    pub data: Buffer,
+    pub size: u32,
+}
+
+impl std::fmt::Debug for JsMultipartFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsMultipartFile")
+            .field("field", &self.field)
+            .field("filename", &self.filename)
+            .field("content_type", &self.content_type)
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+/**
+ * The parsed body of a multipart request.
+ */
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct JsMultipart {
+    pub fields: Vec<JsMultipartField>,
+    pub files: Vec<JsMultipartFile>,
 }
 
 /**
@@ -45,9 +129,13 @@ pub struct JsInterimResponse {
 pub struct JsResponse {
     pub status: Option<u16>,
     pub headers: Option<HashMap<String, String>>,
+    /// Independent `Set-Cookie` headers.
+    pub cookies: Option<Vec<String>>,
     pub body: Option<String>,
     pub binary: Option<Buffer>,
     pub interim: Option<JsInterimResponse>,
+    /// The session update serialized as JSON, when the handler changed it.
+    pub session: Option<String>,
 }
 
 /**
@@ -118,6 +206,61 @@ pub struct JsSecurityHeaders {
 }
 
 /**
+ * Options of the session cookie and the session store.
+ */
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct JsSessionCookieOptions {
+    pub http_only: Option<bool>,
+    pub secure: Option<bool>,
+    pub same_site: Option<String>,
+    pub path: Option<String>,
+    pub domain: Option<String>,
+}
+
+/**
+ * Options of the server-side sessions.
+ */
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct JsSessionOptions {
+    pub name: String,
+    pub max_age: Option<u32>,
+    pub max_sessions: Option<u32>,
+    /// Whether an external `session.store` hook is registered.
+    pub external_store: Option<bool>,
+    pub store_timeout_ms: Option<u32>,
+    pub cookie: Option<JsSessionCookieOptions>,
+}
+
+/**
+ * Options of the CSRF cookie.
+ */
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct JsCsrfCookieOptions {
+    pub http_only: Option<bool>,
+    pub secure: Option<bool>,
+    pub same_site: Option<String>,
+    pub path: Option<String>,
+    pub domain: Option<String>,
+}
+
+/**
+ * Options of the CSRF protection.
+ */
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct JsCsrfOptions {
+    /// `session` or `cookie`.
+    pub mode: String,
+    pub header: String,
+    pub field: String,
+    pub cookie_name: String,
+    pub cookie: Option<JsCsrfCookieOptions>,
+}
+
+/**
  * Security configuration options exposed to JavaScript.
  */
 #[napi(object)]
@@ -132,6 +275,10 @@ pub struct JsSecurityOptions {
     pub max_body_size_bytes: Option<u32>,
     pub headers: Option<JsSecurityHeaders>,
     pub auth: Option<JsAuthConfig>,
+    pub session: Option<JsSessionOptions>,
+    pub csrf: Option<JsCsrfOptions>,
+    /// Explicitly disables the CSRF protection, even when sessions are enabled.
+    pub disable_csrf: Option<bool>,
     pub tls: Option<JsTlsConfig>,
     /// `['*']` trusts every proxy; otherwise the addresses and CIDR ranges that
     /// are allowed to describe the client with `X-Forwarded-For`.
@@ -214,6 +361,11 @@ pub struct JsAuthConfig {
     pub jwt_algorithms: Option<Vec<String>>,
     pub jwt_keys: Option<Vec<JsJwtKey>>,
     pub allow_anonymous: Option<bool>,
+    /// Whether the asynchronous `provider` hook is registered.
+    pub provider: Option<bool>,
+    /// Whether the asynchronous `resolveUser` hook is registered.
+    pub resolve_user: Option<bool>,
+    pub hook_timeout_ms: Option<u32>,
 }
 
 /**
@@ -227,6 +379,34 @@ pub struct JsUser {
 }
 
 pub type HandlerTsfn = ThreadsafeFunction<JsDispatchPayload, ErrorStrategy::Fatal>;
+
+/**
+ * Payload sent to the JavaScript hook dispatcher.
+ */
+#[napi(object)]
+#[derive(Clone)]
+pub struct JsHookPayload {
+    pub id: u32,
+    pub kind: String,
+    /// The hook arguments serialized as JSON.
+    pub payload: String,
+}
+
+/**
+ * Result of a JavaScript hook.
+ */
+#[napi(object)]
+#[derive(Clone, Default)]
+pub struct JsHookOutcome {
+    pub ok: Option<bool>,
+    /// The hook result serialized as JSON.
+    pub value: Option<String>,
+    pub error: Option<String>,
+    /// The HTTP status chosen by an `HttpError` thrown inside the hook.
+    pub status: Option<u16>,
+}
+
+pub type HookTsfn = ThreadsafeFunction<JsHookPayload, ErrorStrategy::Fatal>;
 
 pub enum RouteMatch {
     Found(Arc<HandlerTsfn>, HashMap<String, String>, crate::auth::RouteAuth),

@@ -29,8 +29,13 @@ front of it or next to it.
 
 - The body is buffered before the handler runs, with a default limit of **10 MB**
   (`security.maxBodySize`). Larger bodies answer `413`. There is no streaming or backpressure.
-- JSON and `application/x-www-form-urlencoded` are parsed. A malformed JSON body is delivered as
-  a string. Multipart, XML and binary form parsing are not implemented.
+- JSON, `application/x-www-form-urlencoded` and `multipart/form-data` are parsed. A malformed
+  JSON body is delivered as a string. A multipart body is parsed only for matched routes (proxy
+  routes receive the raw bytes untouched): its text fields become `ctx.body`, its files are
+  exposed in `ctx.files` as `Buffer`s, and a malformed payload answers `400` while a payload over
+  `security.maxBodySize` answers `413`. Multipart parsing is buffered in memory within that
+  limit; there is no streaming upload or disk storage, and text fields are decoded as UTF-8
+  lossily. XML and binary form parsing are not implemented.
 - The `fields` schema only runs on `POST`, `PUT` and `PATCH`.
 
 ## Static files and SPAs
@@ -87,17 +92,32 @@ front of it or next to it.
 - Authentication is **global**, but a route can opt out with `auth: { public: true }`: anonymous
   requests are accepted while a forged or expired credential is still rejected. `allowAnonymous`
   is global too.
-- Credentials are read from headers only: `x-api-key` and `Authorization: Bearer <jwt>`. There are
-  no cookies, sessions, query-string credentials or custom extractors.
+- Credentials are read from headers (`x-api-key` and `Authorization: Bearer <token>`) or from
+  the session cookie when sessions are enabled. There are no query-string credentials or custom
+  extractors beyond the `provider` / `resolveUser` hooks.
 - API keys are hashed at startup and looked up in O(1), so a large number of keys does not slow
-  the verification.
+  the verification. Database-backed API keys and opaque bearer tokens can be validated through
+  `security.auth.provider`, and `security.auth.resolveUser` can refresh or revoke any identity
+  (including session users) on every request; both hooks use JavaScript callbacks with a
+  timeout, so they add an event-loop round trip when enabled.
 - JWT supports **HS256**, **RS256** and **ES256**. Asymmetric keys are configured statically with
   `jwt.publicKeys` or `jwt.jwks` as PEM (`SPKI` or `PKCS#1` RSA) or JWK (`RSA` or `EC` P-256) with
   an optional `kid`; `jwt.algorithms` narrows the accepted algorithms. There is no remote JWKS
-  endpoint (`jwksUri` is rejected), no automatic key rotation, no revocation list and no refresh
-  flow. Other algorithms such as RS512, PS256 or ES384 are not implemented. `exp`, `nbf`, `iss`
-  and `aud` are verified.
-- There is no session store, CSRF protection or login flow.
+  endpoint (`jwksUri` is rejected), no automatic key rotation, no built-in revocation list and
+  no refresh flow. Other algorithms such as RS512, PS256 or ES384 are not implemented. `exp`,
+  `nbf`, `iss` and `aud` are verified. JWT is intended for services, system jobs and high-rank
+  administrators, not as a browser session mechanism.
+- Sessions have no built-in login flow or UI: `session.login(user)` rotates the session and
+  attaches an already verified identity. The default store is in memory and per process (bounded
+  by `maxSessions`); for multiple instances or persistence, provide `security.session.store`
+  hooks backed by your own database or Redis. Session data must be JSON and at most 64 KiB;
+  expiry is absolute and the session cookie is not refreshed on same-id updates. Cookies are not
+  signed or encrypted.
+- CSRF protection covers `POST`, `PUT`, `PATCH` and `DELETE` with one global header (`x-csrf-token`)
+  and body field (`_csrf`); header-authenticated requests and routes or groups with
+  `csrf: false` are exempt. Session mode stores the token in the session (rotated on
+  `login`/`regenerate`); cookie mode is a double-submit cookie that the client must read to send
+  the token. There is no per-route token source or HMAC-signed token format.
 
 ## Rate limiting
 
@@ -161,9 +181,12 @@ front of it or next to it.
   credentials the origin of the request is echoed, because `*` cannot be combined with
   credentials.
 - The preflight is answered before authentication but after the rate limit.
-- There is no CSRF protection. `security.headers: false` disables every browser security header,
-  and an object overrides individual values or omits them with `false`; `Content-Security-Policy`
-  and `Strict-Transport-Security` are only sent when configured. The default browser headers are
+- CSRF protection is automatic with sessions (and opt-in with `security.csrf: true` in cookie
+  mode). It covers the unsafe methods and leaves safe methods, header-authenticated requests and
+  routes with `csrf: false` exempt; see above for its limits.
+- `security.headers: false` disables every browser security header, and an object overrides
+  individual values or omits them with `false`; `Content-Security-Policy` and
+  `Strict-Transport-Security` are only sent when configured. The default browser headers are
   `X-Content-Type-Options`, `X-Frame-Options`, `X-XSS-Protection` and `Referrer-Policy`.
 - IP access rules are configured with `security.allowIps` and `security.denyIps` (IPs or CIDR
   ranges; deny wins over allow) and are evaluated against the resolved client IP. There is no
