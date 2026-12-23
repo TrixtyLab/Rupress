@@ -2,8 +2,8 @@
 
 Rupress ships a standard [Agent Skill](https://agentskills.io) so coding agents can build
 servers and apps with `@trixtylab/rupress`. The skill lives in the repository at
-[`skills/rupress`](../skills/rupress/SKILL.md) and is published inside the npm package (the
-`skills` directory is listed in `package.json#files`).
+[`skills/rupress`](../skills/rupress/SKILL.md). It is distributed from the repository and is
+not included in the npm package tarball.
 
 It works with any agent that reads the Agent Skills layout: OpenCode, Claude Code, Codex,
 Cursor and the rest of the agents supported by the [`skills`](https://github.com/vercel-labs/skills)
@@ -15,24 +15,6 @@ Install the skill directly from the repository:
 
 ```bash
 npx skills add TrixtyLab/Rupress --skill rupress
-```
-
-Or, if your project already depends on `@trixtylab/rupress`, sync the skill bundled with the
-installed package:
-
-```bash
-npm install @trixtylab/rupress
-npx skills sync -y
-```
-
-`skills sync` scans the installed dependencies for `skills/<name>/SKILL.md` and links the skill
-into `.agents/skills/` and the selected agent directories. You can also declare it in your
-project's `package.json`:
-
-```json
-{
-  "skills": ["npm:@trixtylab/rupress"]
-}
 ```
 
 Pass `-g` to `skills add` to install it globally instead of per project, or `--copy` to copy the
@@ -72,5 +54,4 @@ When the public API or CLI changes:
 1. Update the source documentation in `doc/`.
 2. Update `skills/rupress/SKILL.md` if the workflow, core model, task-to-document table or
    guardrails changed.
-3. Check that `pnpm dlx skills add ./ --list` discovers `rupress` and that the package tarball
-   includes `skills/rupress/` (see the `files` array in `package.json`).
+3. Check that `pnpm dlx skills add ./ --list` discovers `rupress`.
