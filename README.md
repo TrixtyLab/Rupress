@@ -114,6 +114,20 @@ supports static mounts, a proxy for development servers, CORS, cache and securit
 See the [CLI guide](https://github.com/TrixtyLab/Rupress/blob/master/doc/cli.md) for the
 flags, framework recipes and configuration reference.
 
+## AI agent skill
+
+The repository ships a standard [Agent Skill](https://agentskills.io) in
+[`skills/rupress`](https://github.com/TrixtyLab/Rupress/blob/master/skills/rupress/SKILL.md) so
+coding agents can build servers and apps with Rupress. The skill instructs the agent to read the
+full documentation bundled inside the installed npm package (`doc/`) as the source of truth.
+
+```bash
+# Install from this repository into a project (OpenCode, Claude Code, Codex, Cursor, ...)
+npx skills add TrixtyLab/Rupress --skill rupress
+```
+
+See the [skill guide](https://github.com/TrixtyLab/Rupress/blob/master/doc/skills.md) for details.
+
 ## Documentation
 
 The full documentation lives in [`doc/`](https://github.com/TrixtyLab/Rupress/blob/master/doc/README.md):

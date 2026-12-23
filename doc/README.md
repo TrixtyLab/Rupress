@@ -18,6 +18,7 @@ declarative JavaScript API.
 | 9 | [Architecture](./architecture.md) | The split between Rust and JavaScript and the build pipeline. |
 | 10 | [Development](./development.md) | Building, running the tests and contributing. |
 | 11 | [Limitations](./limitations.md) | What the server does not do, and what to use instead. |
+| 12 | [AI agent skill](./skills.md) | The bundled Agent Skill, installing it with `npx skills` and its layout. |
 
 ## Conventions
 
